@@ -10,7 +10,7 @@ The world, the scenes, and the report are described in `ORACLE-SPEC.md`. Read th
 
 ## What it is
 
-- One Rattle file, `src/main.rt`, 2,308 lines.
+- One Rattle file, `src/main.rt`, 2,446 lines.
 - Energy is stored in whole units: 1.0 energy = 1,048,576 units.
 - Four kinds of creature live on a square grid. Each eats one kind of food and leaves the next, so the chain closes back onto itself.
 - A scene describes the world to run, including its seed, and the ranges that measured quantities are expected to fall in. Ranges carry their source, such as `[paper]` for a value derived on paper and `[guess]` for a value not yet measured.

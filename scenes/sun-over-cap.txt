@@ -1,0 +1,4 @@
+# Over-cap sunlight: 500000001 units per square, split between food 0 and food 2.
+version = over-cap-v1
+sunlight_per_square = 500000001 units
+split = g0:250000001, g2:250000000

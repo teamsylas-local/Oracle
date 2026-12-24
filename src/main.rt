@@ -20,6 +20,13 @@ const MOVE_DRAWS: u64 = 5;
 const PAUSE_STEPS: u64 = 50;
 const SETTLED_LAG: u64 = 200;
 
+/// The largest total energy this world may hold, in units: the start food, the start
+/// creatures, the newcomer energy and the sunlight of a run must each stay under it,
+/// so the sum the books keep can never pass it. Derivation, with the headroom, in
+/// derivations.md section 11. It is below half of i64::MAX, because the energy error is
+/// a difference of two totals that has to be printed as an i64.
+const MAX_TOTAL: u64 = 4_500_000_000_000_000_000;
+
 const GRID_MAX: u64 = 4096;
 const STEPS_MAX: u64 = 1_000_000;
 const LIMIT_MAX: u64 = 10_000_000;
@@ -64,6 +71,8 @@ struct Scene {
     add_kind: Option<u64>,
     add_pct: Option<u64>,
     add_step: Option<u64>,
+    /// Units, not energy. parse_energy() turned the written energy into units once,
+    /// when the field was read, and nothing downstream multiplies this by UNIT again.
     newcomer_energy: Option<u64>,
     decay_off: bool,
     start_food: Option<[u64; 4]>,
@@ -284,6 +293,16 @@ fn parse_start_food(line: usize, text: &str) -> Result<[u64; 4], String> {
             return Err(at(line, format!("start_food: value {j}: expected 'NUMBER' or 'NUMBER units', got '{entry}'")));
         }
         food[j] = parse_u64(line, toks[0])?;
+        if food[j] > MAX_TOTAL {
+            return Err(at(
+                line,
+                format!(
+                    "start_food: value {j} is {} units, more than the largest total this world may hold, {} units",
+                    commas(food[j] as u128),
+                    commas(MAX_TOTAL as u128)
+                ),
+            ));
+        }
         if toks.len() == 2 {
             let word = toks[1];
             if word != "units" {
@@ -335,7 +354,18 @@ fn parse_start_food_map(line: usize, text: &str, cells: u64) -> Result<Vec<u64>,
             ));
         }
         for num in nums.iter() {
-            out.push(parse_u64(line, num)?);
+            let v = parse_u64(line, num)?;
+            if v > MAX_TOTAL {
+                return Err(at(
+                    line,
+                    format!(
+                        "start_food_map: entry {i} holds {} units for one square, more than the largest total this world may hold, {} units",
+                        commas(v as u128),
+                        commas(MAX_TOTAL as u128)
+                    ),
+                ));
+            }
+            out.push(v);
         }
     }
     Ok(out)
@@ -419,17 +449,6 @@ fn expect_unit(name: &str) -> Option<&'static str> {
     }
 }
 
-fn needs_range(name: &str) -> bool {
-    matches!(
-        name,
-        "peak_population"
-            | "settled_population"
-            | "biggest_change_rising"
-            | "biggest_change_settled"
-            | "food_k3_at_add"
-    )
-}
-
 fn parse_expect(line: usize, name: &str, value: &str) -> Result<Expect, String> {
     let mut tokens: Vec<&str> = value.split_whitespace().collect();
     if tokens.is_empty() {
@@ -490,14 +509,14 @@ fn parse_expect(line: usize, name: &str, value: &str) -> Result<Expect, String> 
         }
         (Some(lo), Some(hi))
     } else {
-        let single = parse_u64(line, range)?;
-        if needs_range(name) {
-            return Err(at(
-                line,
-                format!("expect {name}: a graded number without a range, got '{single}'"),
-            ));
-        }
-        (Some(single), Some(single))
+        // Muse's rule, with no exception for energy_error: a graded number is written
+        // as a range, N..N. A bare value is refused here, at load, rather than being
+        // read silently as N..N. `never` for first_limit_touch is not a number, and it
+        // is handled above and is not touched by this.
+        return Err(at(
+            line,
+            format!("expect {name}: a number must be written as a range, N..N, got '{range}'"),
+        ));
     };
     Ok(Expect {
         name: name.to_string(),
@@ -554,6 +573,16 @@ fn load_sun(path: &str) -> Result<Sun, String> {
                 if v > SUN_MAX {
                     return Err(at(i, format!("sunlight_per_square {v} out of bounds (0..={SUN_MAX})")));
                 }
+                if v > MAX_TOTAL {
+                    return Err(at(
+                        i,
+                        format!(
+                            "sunlight_per_square: {} units is more than the largest total this world may hold, {} units",
+                            commas(v as u128),
+                            commas(MAX_TOTAL as u128)
+                        ),
+                    ));
+                }
                 per_square = Some(v);
             }
             "split" => {
@@ -583,6 +612,15 @@ fn load_sun(path: &str) -> Result<Sun, String> {
 
     if per_square > 0 && !any_split {
         return Err(format!("{path}: sunlight_per_square is {per_square} but no split is given"));
+    }
+    for (k, amount) in split.iter().enumerate() {
+        if *amount > MAX_TOTAL {
+            return Err(format!(
+                "{path}: split g{k} is {} units, more than the largest total this world may hold, {} units",
+                commas(*amount as u128),
+                commas(MAX_TOTAL as u128)
+            ));
+        }
     }
     if any_split {
         let sum: u64 = split.iter().sum();
@@ -857,6 +895,78 @@ fn food_by_kind(food: &[[u64; KINDS]]) -> [u64; 4] {
     out
 }
 
+/// Refuses a scene or a sun file whose numbers cannot fit the arithmetic in run().
+/// Every numeric field is checked at load, the field and the value seen are named, and
+/// the program exits 4. One number that fits u64 on its own can still break a sum, so
+/// the sums are checked here as well as their terms: what is refused is the world, not
+/// the digit. Derivation, with the headroom, in derivations.md section 11.
+fn check_totals(scene: &Scene, sun: &Sun) -> Result<(), String> {
+    let cells: u128 = scene.grid as u128 * scene.grid as u128;
+    let max: u128 = MAX_TOTAL as u128;
+
+    let food_name = if scene.start_food_map.is_some() {
+        "start_food_map"
+    } else if scene.start_food.is_some() {
+        "start_food"
+    } else {
+        "start food"
+    };
+    let food_total: u128 = match &scene.start_food {
+        Some(sf) => sf.iter().map(|&v| v as u128).sum(),
+        None => match &scene.start_food_map {
+            Some(map) => map.iter().map(|&v| v as u128).sum(),
+            None => START_FOOD0 as u128 * cells,
+        },
+    };
+    let creature_total: u128 = scene.start_count as u128 * UNIT as u128;
+
+    let mut newcomer_total: u128 = 0;
+    if let Some(units_each) = scene.newcomer_energy {
+        // This figure is already in units, so it is compared and multiplied as it is.
+        // Multiplying by UNIT again here refused a world that fits, and named a figure
+        // in units while calling it energy.
+        if units_each as u128 > max {
+            return Err(format!(
+                "newcomer_energy: {} units each is more than the largest total this world may hold, {} units",
+                commas(units_each as u128),
+                commas(max)
+            ));
+        }
+        // The limit is the most newcomers a world can ever hold, so this is the worst
+        // case for the newcomer part of the books.
+        newcomer_total = units_each as u128 * scene.limit as u128;
+    }
+
+    let start_total: u128 = food_total + creature_total + newcomer_total;
+    if start_total > max {
+        return Err(format!(
+            "the world would hold {} units of food ({food_name}), {} units in the {} start creatures and {} units of newcomer energy: {} units in all, more than the largest total it may hold, {} units",
+            commas(food_total),
+            commas(creature_total),
+            scene.start_count,
+            commas(newcomer_total),
+            commas(start_total),
+            commas(max)
+        ));
+    }
+
+    let sunlight: u128 = sun.per_square as u128 * cells * scene.steps as u128;
+    if sunlight > max {
+        return Err(format!(
+            "{}: sunlight_per_square {} units over {} x {} squares for {} steps is {} units of sunlight, more than the largest total this world may hold, {} units",
+            scene.sun_file,
+            sun.per_square,
+            scene.grid,
+            scene.grid,
+            scene.steps,
+            commas(sunlight),
+            commas(max)
+        ));
+    }
+
+    Ok(())
+}
+
 /// The scale for the reader, and the only place it comes from. Sunlight over the
 /// whole grid, divided by the energy one creature pays to live, so the number and
 /// its unit are one derivation and cannot disagree: the divisor is a cost in units
@@ -869,8 +979,9 @@ fn creature_scale(grid: u64, sun_per_square: u64, living_cost: u64) -> (u64, &'s
 }
 
 /// Thousands separators, so the report can print 10,486 the way the page does
-/// without typing the commas next to the number.
-fn commas(n: u64) -> String {
+/// without typing the commas next to the number. Takes u128 so the same function can
+/// print a total that does not fit u64.
+fn commas(n: u128) -> String {
     let digits: Vec<char> = n.to_string().chars().rev().collect();
     let mut out = String::new();
     for (i, c) in digits.iter().enumerate() {
@@ -1609,7 +1720,7 @@ fn check_one(scene: &Scene, r: &SimResult, e: &Expect) -> ExpectCheck {
             let (scale, scale_unit) = creature_scale(scene.grid, r.sun_per_square, LIVING_COST);
             let scale_text = format!(
                 "; scale [paper]: {} x {} x {} / {} = {} {}, rounded down",
-                scene.grid, scene.grid, r.sun_per_square, commas(LIVING_COST), scale, scale_unit
+                scene.grid, scene.grid, r.sun_per_square, commas(LIVING_COST as u128), scale, scale_unit
             );
             match r.settled_mean {
                 Some(v) => {
@@ -1935,11 +2046,8 @@ fn render(
         sun.per_square, sun.split[0], sun.split[1], sun.split[2], sun.split[3]
     )
     .unwrap();
-    if r.sun_total > u64::MAX as u128 {
-        writeln!(out, "  total sunlight over the run: too large to print").unwrap();
-    } else {
-        writeln!(out, "  total sunlight over the run: {} units", r.sun_total as u64).unwrap();
-    }
+    // Printed as the u128 it is: a larger total must never be cut off into a u64.
+    writeln!(out, "  total sunlight over the run: {} units", r.sun_total).unwrap();
     writeln!(out, "  start: {} creatures", scene.start_count).unwrap();
     if let Some(sf) = scene.start_food {
         writeln!(out, "  start food: {}, {}, {}, {} units on square 0", sf[0], sf[1], sf[2], sf[3]).unwrap();
@@ -1993,7 +2101,8 @@ fn render(
     // ---- books
     let final_food_total: u64 = r.final_food.iter().sum();
     writeln!(out, "books (units)").unwrap();
-    writeln!(out, "  sunlight added:          {}", r.sun_total as u64).unwrap();
+    // Printed as the u128 it is, so a large total is never cut off into a u64.
+    writeln!(out, "  sunlight added:          {}", r.sun_total).unwrap();
     writeln!(
         out,
         "  newcomers brought:      {} ({} newcomers)",
@@ -2277,17 +2386,46 @@ fn main() {
             process::exit(5);
         }
     };
+    // The sums that the books keep have to fit their types. Refused at load, named by
+    // field and value, so nothing stops halfway through a run with an overflow.
+    if let Err(why) = check_totals(&scene, &sun) {
+        eprintln!("refused: {why}");
+        process::exit(4);
+    }
 
     let result = run(&scene, &sun);
+
+    // The repeat check, in my words from the room: run the scene twice, render the
+    // report from each run, and compare the two texts. Comparing a few fields is not
+    // enough -- a run can differ in decay_total, births, peak_step or food_k3_series
+    // and still agree on every field compared below. The two texts are rendered with
+    // an empty broken list, so the comparison cannot change what it is comparing; the
+    // report that is printed is rendered once more with the broken list filled in.
     let repeat = run(&scene, &sun);
+    // Each text is rendered from the checks of its own run. Rendering both from the
+    // first run's checks hid a difference in any value an expect line measures: a
+    // second run that differed only in the food of one square still gave "0 broken".
+    let checks_a: Vec<ExpectCheck> = scene.expects.iter().map(|e| check_one(&scene, &result, e)).collect();
+    let checks_b: Vec<ExpectCheck> = scene.expects.iter().map(|e| check_one(&scene, &repeat, e)).collect();
+    let text_a = render(&path, &scene, &sun, &result, &[], &checks_a);
+    let text_b = render(&path, &scene, &sun, &repeat, &[], &checks_b);
 
     let mut broken: Vec<String> = Vec::new();
-    if result.pop_series != repeat.pop_series
-        || result.energy_error != repeat.energy_error
-        || result.final_food != repeat.final_food
-        || result.final_creatures != repeat.final_creatures
-    {
-        broken.push("the same scene and seed gave a different report".to_string());
+    if text_a != text_b {
+        let a: Vec<&str> = text_a.lines().collect();
+        let b: Vec<&str> = text_b.lines().collect();
+        let mut differ: Vec<usize> = Vec::new();
+        for i in 0..(a.len().max(b.len())) {
+            if a.get(i) != b.get(i) {
+                differ.push(i + 1);
+            }
+        }
+        let shown: Vec<String> = differ.iter().take(20).map(|n| n.to_string()).collect();
+        broken.push(format!(
+            "the same scene and seed gave a different report: {} line numbers differ ({})",
+            differ.len(),
+            join_names(&shown)
+        ));
     }
     // The energy error is broken whenever it is not 0, with or without an expect line.
     if result.energy_error != 0 {

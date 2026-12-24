@@ -11,4 +11,4 @@ add = g3:2% of population_before at step 1
 newcomer_energy = 1.0 energy
 
 expect paid_to_live = 796936..796936 units [paper]
-expect energy_error = 0 energy [paper]
+expect energy_error = 0..0 energy [paper]

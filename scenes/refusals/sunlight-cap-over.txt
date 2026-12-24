@@ -1,0 +1,10 @@
+# Sunlight cap: sunlight_per_square x grid x grid x steps is just over the cap
+grid = 100
+seed = 1
+limit = 40000
+steps = 900000
+sun_file = sun-over-cap.txt
+start = g0:200, g1:200, g2:200, g3:200
+
+expect energy_error = 0..0 energy [paper]
+predict_outside = nothing

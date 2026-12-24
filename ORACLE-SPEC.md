@@ -36,7 +36,7 @@ All three: `grid = 39, seed = 1, limit = 40000, steps = 6000, newcomer_energy = 
 expect peak_population        = 2000..8000 creatures [guess]     expect biggest_change_rising  = 0..15 %       [guess]
 expect settled_population     = 2000..8000 creatures [guess]     expect biggest_change_settled = 0..5 %        [guess]
 expect first_limit_touch      = never                [guess]     expect food_k3_at_add         = 0..500 energy [guess]  (only with an add)
-expect energy_error           = 0 energy             [paper]
+expect energy_error           = 0..0 energy          [paper]
 ```
 - Rising: until, for the first time, there has been no new highest population for 50 steps (`last_rise_step`). Settled: from 200 steps after that to the
   end, or "not reached". `settled_population` is the mean over the settled part.

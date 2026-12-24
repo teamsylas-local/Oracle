@@ -1,0 +1,12 @@
+# Start cap: food plus creatures plus newcomers is one unit over the cap
+grid = 4
+seed = 1
+limit = 1
+steps = 1
+sun_file = sun-even-v1.txt
+start = g0:1
+newcomer_energy = 1.0 energy
+start_food = 1125000000000000000, 1125000000000000000, 1125000000000000000, 1124999999997902849 units
+
+expect energy_error = 0..0 energy [paper]
+predict_outside = nothing

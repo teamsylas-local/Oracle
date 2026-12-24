@@ -10,5 +10,5 @@ expect settled_population     = 2000..8000 creatures [guess]
 expect first_limit_touch      = never [guess]
 expect biggest_change_rising  = 0..15 % [guess]
 expect biggest_change_settled = 0..5 % [guess]
-expect energy_error           = 0 energy [paper]
+expect energy_error           = 0..0 energy [paper]
 predict_outside = nothing

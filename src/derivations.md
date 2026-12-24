@@ -441,3 +441,145 @@ any run, and the page says they stay unless she gives a new reason. The Kinmere
 average 4,976 to 4,982 creatures is a measured range from a comparison, not a
 calculation from this page. If a reader wants a derivation for any of those, it does
 not exist yet.
+
+## 11. The largest numbers a scene may hold (added 23 December, from Flint's review)
+This section is about what the program refuses, not about what any world contains. It
+is written the same way as the rest, because a bound that is not derived is a number
+somebody has to take on trust.
+
+The trouble it answers: the books are u64, and the energy error is printed as an i64.
+A number that fits u64 on its own can still break a sum. 18,446,744,073,709,551,615
+units fits u64 and is the largest number of all, so adding it to anything stops the
+program. Claude ran three scenes of that kind with the program of 23 December: each
+stopped with "attempt to add with overflow" and exit code 132, no line and no reason.
+The two that were hardest to see are the ones where every number in the file is small
+enough on its own: 9,000,000,000,000,000,000 units on each of three squares, or
+10,000,000,000,000 energy per newcomer with two newcomers. So the loader checks the
+sums as well as the terms.
+
+### MAX_TOTAL = 4,500,000,000,000,000,000 units
+- what it bounds: each of two separate checks in check_totals, not the world's own
+  total. Start food, start creatures and newcomer energy are added together and
+  compared with it in one sum; the sunlight of the whole run is compared with it in
+  another. The world's total can therefore reach twice MAX_TOTAL,
+  9,000,000,000,000,000,000 units, since paying, decaying and dying only take energy
+  out. The wall is set below half of i64::MAX so that every total the books can hold
+  still fits the i64 that prints the energy error. The reason this section used to
+  give, that the error is a difference of two totals, is not the reason: each of those
+  two totals is under that same bound, so the difference of them is too, and it is the
+  bound on the totals, not on the difference, that decides the wall.
+- inputs: none. It is chosen, and here is why.
+- calculation and headroom, stated out: i64::MAX is 9,223,372,036,854,775,807. The
+  largest total the books can hold is twice MAX_TOTAL, because the two checks above are
+  separate: 2 x 4,500,000,000,000,000,000 = 9,000,000,000,000,000,000 units.
+  9,223,372,036,854,775,807 - 9,000,000,000,000,000,000 = 223,372,036,854,775,807 units
+  are left over, which is about 213,024,174,552 energy. That is not a tight headroom:
+  it is more than seven hundred thousand times the whole run's sunlight of good.txt,
+  297,067 energy. The old entry said "about 0.21 energy", which was wrong by more than
+  twelve orders of magnitude; the figure above is the units divided by 1,048,576.
+- why the products are not a problem: every product inside run() is done in u128 and
+  comes back down, and each of those divisions can only make the answer smaller than a
+  term that has already been checked -- waste is energy x 655 / 65,536, eating is
+  ask x store / total ask, sunlight is units x squares x steps and its total is
+  carried as a u128 and printed as one. The report no longer cuts any total into a
+  u64, so there is nothing left to truncate quietly.
+- how far the real scenes are from the wall: good.txt has 34,133 units per square per
+  step, 1,521 squares and 6,000 steps, so its sunlight for the run is
+  34,133 x 1,521 x 6,000 = 311,497,758,000 units, and its starting food is
+  1,521 x 10,486 = 15,949,206 units. The old entry gave the product 15,949,186, which
+  is 20 units short. That is about seven orders of magnitude below the wall, not eight.
+  The wall is against overflow, not a model of any world, and no scene here comes near
+  it.
+- result: 4,500,000,000,000,000,000 units. Version 5. Worked out by: Qwen4, from the
+  types and the arithmetic in main.rt; the three overflow scenes are Claude's. Claude
+  has since checked the bound independently, from run() and without this text, and the
+  bound holds. The corrections below are Claude's arithmetic against Qwen4's prose;
+  none of them changes the bound or what the program refuses.
+
+### What is refused, and in which words
+- each food number of `start_food`, and each of the four numbers of a
+  `start_food_map` entry: more than MAX_TOTAL units. A single number above the whole
+  world cannot be in the world, so it is refused before anything is added to it.
+  18,446,744,073,709,551,615 units is refused here, on the value's own line.
+- the start food in total, the energy of the start creatures (start count x 1,048,576
+  units) and the newcomer energy times the limit: more than MAX_TOTAL units.
+  newcomer_energy x limit is the worst case, because the limit is the most newcomers a
+  world can ever hold. Each term is compared in units, and the newcomer term is
+  `newcomer_energy` as read times the limit, with nothing multiplied in between.
+  10,000,000,000,000 energy is 10,000,000,000,000 x 1,048,576 =
+  10,485,760,000,000,000,000 units, which is above MAX_TOTAL on its own, so it is
+  refused by its own size; two of them in a world of any size would have been refused
+  by the sum. 9,000,000,000,000,000,000 units is refused in the same sum, although it is
+  about 49% of the way to the largest u64, 18,446,744,073,709,551,615. The old entry
+  called it a fifth of the way, which it is not.
+
+### One conversion, not two (fixed 23 December, from the same review)
+The bug was not the wall, it was a units figure being converted twice. `parse_energy`
+turns written energy into units once; `Scene::newcomer_energy` holds that figure in
+units; the check must use it as it is. The program of 23 December multiplied it by
+1,048,576 again, so `newcomer_energy = 5000000 energy` was reported as "5,242,880,000,000
+energy = 5,497,558,138,880,000,000 units each" -- a number that is neither, because
+5,000,000 energy is 5,242,880,000,000 units, and the figure printed was that number
+times the energy again. The fix is in the check, and no scene on the page changes.
+
+What the wall does not refuse, although the old entry here said it did:
+
+- `newcomer_energy = 1.0 energy` with `limit = 10,000,000` runs. 10,000,000 creatures at
+  1,048,576 units each hold 10,000,000 x 1,048,576 = 10,485,760,000,000 units, which is
+  about 1 part in 429,153 of MAX_TOTAL. The old entry multiplied the limit by the energy
+  a second time, once for units and once more, and got 10,485,760,000,000,000,000 units,
+  a number that is no product of anything. With 1.0 energy per newcomer the newcomer
+  part of the check alone would not reach the wall until the limit was about
+  4,291,534,423,828, so no scene with that newcomer energy can reach it: `limit` is bounded
+  at 10,000,000. A scene with the same newcomer energy and the page's limit of 40,000
+  holds 41,943,040,000 units of newcomer energy.
+- `newcomer_energy = 5000000 energy` with a limit above 858,306 is likewise refused by the product; at or below it, it runs, because 5,242,880,000,000 units is under MAX_TOTAL: 858,306 x 5,242,880,000,000 = 4,499,995,361,280,000,000 units, and one more is over the wall.
+
+Nothing else about the check changed: the terms are still each compared, the product is
+still the worst case, and every refusal still names the field and the value seen and
+exits 4.
+- `sunlight_per_square` of the sun file: more than MAX_TOTAL units on its own, and the
+  product of sunlight_per_square x squares x steps: more than MAX_TOTAL units. With
+  the largest values allowed today, 1,000,000,000 units x 4,096 x 4,096 squares x
+  1,000,000 steps is 16,777,216,000,000,000,000,000 units, which no u64 holds. It is
+  about 3,728 times MAX_TOTAL and about 909 times the largest u64, and it still
+  fits the u128 the check computes it in, which is why the refusal happens with a
+  number rather than by stopping. The old entry had one group of zeros too many,
+  16,777,216,000,000,000,000,000,000, and printed that figure without its unit; the
+  product is in units, and so is the answer. Each split entry of the sun file is
+  checked the same way.
+- paid to live needs no check of its own, and here is the arithmetic that says why: it
+  cannot exceed limit x steps x 10,486 units, which at the bounds is
+  10,000,000 x 1,000,000 x 10,486 = 104,860,000,000,000,000 units, which is about
+  100,002,288,818 energy and about 2.3% of MAX_TOTAL. The old entry called that
+  "about 0.1 energy", which is wrong by more than twelve orders of magnitude. It stays
+  inside MAX_TOTAL whatever the other bounds are.
+- the fields that already had bounds keep them unchanged: grid 1..=4,096,
+  steps 1..=1,000,000, limit 1..=10,000,000, sunlight_per_square 0..=1,000,000,000,
+  a start count not above the limit, an add at a step inside the run, newcomer_energy
+  written in energy, food written in units.
+- every refusal names the field and the value seen and exits 4, the code the page's
+  other load refusals already use.
+- version 5.
+
+### One scene changes its mind
+`start_food = 9000000000000000000, 9000000000000000000, 0, 0 units` on grid 2 ran
+under the program of 23 December: the sum just fits u64, 1.8e19 units, and nothing
+else is in the world to push it over. Under this section it is refused, because the
+same sum has to be printed as an i64 energy error and the wall is set for that. This
+is a change in what is refused, not in any number a report prints.
+
+## 12. Two changes from the same review that are not derivations
+They are rules about the program and the loader, so they have no numbers to derive;
+they are recorded here so a reader knows where they came from.
+
+- the repeat check. My words from the room: run the scene twice, render the report
+  from each run, and compare the two texts; if they differ, count it broken and print
+  the line numbers that differ. Comparing pop_series, energy_error, final_food and
+  final_creatures was not enough: Claude built a copy whose second run differs in
+  decay_total, births, peak_step and food_k3_series and still reported 0 broken.
+- the range rule. Muse's words from the room: the page rule stands, a graded number is
+  written as a range, N..N, and the program refuses a bare value at load instead of
+  reading it as N..N; no exception for energy_error, because if it is graded it is a
+  range like the others. `first_limit_touch = never` is not a number and is left as it
+  is. Every scene on the page already writes ranges, so nothing on the page changes.
