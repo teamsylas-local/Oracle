@@ -1,0 +1,24 @@
+# Muse's first paper world. The exact end values and their lines are Muse's; the five population and energy_error lines were written by Claude
+grid = 1
+seed = 1
+limit = 10
+steps = 2
+sun_file = sun-none-v1.txt
+decay = off
+start = g0:1
+start_food = 1048576, 0, 0, 0 units
+
+expect peak_population        = 1..1 creatures [paper]
+expect settled_population     = 1..1 creatures [paper]
+expect first_limit_touch      = never [paper]
+expect biggest_change_rising  = 0..0 % [paper]
+expect biggest_change_settled = 0..0 % [paper]
+expect creature_0_energy_end  = 1780238..1780238 units [paper]
+expect food_0_end             = 262144..262144 units [paper]
+expect food_1_end             = 33798..33798 units [paper]
+expect food_2_end             = 0..0 units [paper]
+expect food_3_end             = 0..0 units [paper]
+expect paid_to_live           = 20972..20972 units [paper]
+expect refused_splits         = 0..0 splits [paper]
+expect deaths_unexplained     = 0..0 deaths [paper]
+expect energy_error           = 0 energy [paper]

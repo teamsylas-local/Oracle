@@ -1,0 +1,4 @@
+# Even sunlight: 34,133 units per square per step, split between food 0 and food 2.
+version = even-v1
+sunlight_per_square = 34133 units
+split = g0:17067, g2:17066

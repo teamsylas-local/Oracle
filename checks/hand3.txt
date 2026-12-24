@@ -1,0 +1,16 @@
+# Claude's check: three creatures ask for more than the square holds, so every ask is cut
+grid = 1
+seed = 1
+limit = 10
+steps = 1
+sun_file = sun-none-v1.txt
+decay = off
+start = g0:3
+start_food = 1048576, 0, 0, 0 units
+
+expect peak_population        = 3..3 creatures [paper]
+expect settled_population     = 3..3 creatures [paper]
+expect first_limit_touch      = never [paper]
+expect biggest_change_rising  = 0..0 % [paper]
+expect biggest_change_settled = 0..0 % [paper]
+expect energy_error           = 0 energy [paper]

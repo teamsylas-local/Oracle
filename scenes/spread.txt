@@ -1,0 +1,61 @@
+# Spread: no creatures, one spread, no sun, decay off
+# Snapshot t = floor(amount / 10); debit 4t; credit t to each of four neighbours.
+# (0,0): food 0 t=100, food 1 t=10.  (1,1): food 2 t=100, food 3 t=10.
+grid = 3
+seed = 1
+limit = 10
+steps = 1
+sun_file = sun-none-v1.txt
+decay = off
+start = none
+start_food_map = 1000,105,0,0; 0,0,0,0; 0,0,0,0; 0,0,0,0; 0,0,1000,105; 0,0,0,0; 0,0,0,0; 0,0,0,0; 0,0,0,0 units
+
+expect peak_population        = 0..0 creatures [paper]
+expect settled_population     = 0..0 creatures [paper]
+expect first_limit_touch      = never [paper]
+# No biggest_change_* expects: 0 creatures, no steps to compare.
+# The report shows them uncovered ("no steps to compare").
+expect square_0_0_food_0_end  = 600..600 units [paper]
+expect square_0_0_food_1_end  = 65..65 units [paper]
+expect square_0_0_food_2_end  = 0..0 units [paper]
+expect square_0_0_food_3_end  = 0..0 units [paper]
+expect square_0_1_food_0_end  = 100..100 units [paper]
+expect square_0_1_food_1_end  = 10..10 units [paper]
+expect square_0_1_food_2_end  = 100..100 units [paper]
+expect square_0_1_food_3_end  = 10..10 units [paper]
+expect square_0_2_food_0_end  = 100..100 units [paper]
+expect square_0_2_food_1_end  = 10..10 units [paper]
+expect square_0_2_food_2_end  = 0..0 units [paper]
+expect square_0_2_food_3_end  = 0..0 units [paper]
+expect square_1_0_food_0_end  = 100..100 units [paper]
+expect square_1_0_food_1_end  = 10..10 units [paper]
+expect square_1_0_food_2_end  = 100..100 units [paper]
+expect square_1_0_food_3_end  = 10..10 units [paper]
+expect square_1_1_food_0_end  = 0..0 units [paper]
+expect square_1_1_food_1_end  = 0..0 units [paper]
+expect square_1_1_food_2_end  = 600..600 units [paper]
+expect square_1_1_food_3_end  = 65..65 units [paper]
+expect square_1_2_food_0_end  = 0..0 units [paper]
+expect square_1_2_food_1_end  = 0..0 units [paper]
+expect square_1_2_food_2_end  = 100..100 units [paper]
+expect square_1_2_food_3_end  = 10..10 units [paper]
+expect square_2_0_food_0_end  = 100..100 units [paper]
+expect square_2_0_food_1_end  = 10..10 units [paper]
+expect square_2_0_food_2_end  = 0..0 units [paper]
+expect square_2_0_food_3_end  = 0..0 units [paper]
+expect square_2_1_food_0_end  = 0..0 units [paper]
+expect square_2_1_food_1_end  = 0..0 units [paper]
+expect square_2_1_food_2_end  = 100..100 units [paper]
+expect square_2_1_food_3_end  = 10..10 units [paper]
+expect square_2_2_food_0_end  = 0..0 units [paper]
+expect square_2_2_food_1_end  = 0..0 units [paper]
+expect square_2_2_food_2_end  = 0..0 units [paper]
+expect square_2_2_food_3_end  = 0..0 units [paper]
+expect food_0_end             = 1000..1000 units [paper]
+expect food_1_end             = 105..105 units [paper]
+expect food_2_end             = 1000..1000 units [paper]
+expect food_3_end             = 105..105 units [paper]
+expect paid_to_live           = 0..0 units [paper]
+expect refused_splits         = 0..0 splits [paper]
+expect deaths_unexplained     = 0..0 deaths [paper]
+expect energy_error           = 0 energy [paper]

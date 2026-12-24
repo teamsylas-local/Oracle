@@ -1,0 +1,17 @@
+# Bad: g3 arrives after its food has piled up
+grid = 39
+seed = 1
+limit = 40000
+steps = 6000
+sun_file = sun-even-v1.txt
+start = g0:200, g1:200, g2:200
+add = g3:2% of population_before at step 4000
+
+expect peak_population        = 2000..8000 creatures [guess]
+expect settled_population     = 2000..8000 creatures [guess]
+expect first_limit_touch      = never [guess]
+expect biggest_change_rising  = 0..15 % [guess]
+expect biggest_change_settled = 0..5 % [guess]
+expect food_k3_at_add         = 0..500 energy [guess]
+expect energy_error           = 0 energy [paper]
+predict_outside = food_k3_at_add, biggest_change_settled

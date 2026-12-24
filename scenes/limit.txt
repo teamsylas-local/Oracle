@@ -1,0 +1,21 @@
+# A world that reaches its limit. Muse asked for this scene; Claude wrote it and worked it out by hand
+# Each creature eats half of food 0: 3,145,728. Waste 31,440, living 10,486: 3,103,802. Both could split, one place is free: lowest id first.
+grid = 1
+seed = 1
+limit = 3
+steps = 1
+sun_file = sun-none-v1.txt
+decay = off
+start = g0:2
+start_food = 4194304, 0, 0, 0 units
+
+expect first_limit_touch      = 1..1 step [paper]
+expect refused_splits         = 1..1 splits [paper]
+expect creature_0_energy_end  = 1551901..1551901 units [paper]
+expect creature_1_energy_end  = 3103802..3103802 units [paper]
+expect creature_2_energy_end  = 1551901..1551901 units [paper]
+expect food_0_end             = 0..0 units [paper]
+expect food_1_end             = 62880..62880 units [paper]
+expect paid_to_live           = 20972..20972 units [paper]
+expect deaths_unexplained     = 0..0 deaths [paper]
+expect energy_error           = 0 energy [paper]

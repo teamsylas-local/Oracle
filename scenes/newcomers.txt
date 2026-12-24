@@ -1,0 +1,14 @@
+# Newcomers. Muse's scene, worked out by hand: 2% of 75 is 1.5, rounded down 1, so 76 creatures pay 10,486 units each.
+grid = 1
+seed = 1
+limit = 100
+steps = 1
+sun_file = sun-none-v1.txt
+decay = off
+start = g0:25, g1:25, g2:25
+start_food = 0, 0, 0, 0 units
+add = g3:2% of population_before at step 1
+newcomer_energy = 1.0 energy
+
+expect paid_to_live = 796936..796936 units [paper]
+expect energy_error = 0 energy [paper]

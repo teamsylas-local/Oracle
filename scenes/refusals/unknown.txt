@@ -1,0 +1,16 @@
+# Good: g3 is there from the start
+grid = 39
+colour = blue
+seed = 1
+limit = 40000
+steps = 6000
+sun_file = sun-even-v1.txt
+start = g0:200, g1:200, g2:200, g3:200
+
+expect peak_population        = 2000..8000 creatures [guess]
+expect settled_population     = 2000..8000 creatures [guess]
+expect first_limit_touch      = never [guess]
+expect biggest_change_rising  = 0..15 % [guess]
+expect biggest_change_settled = 0..5 % [guess]
+expect energy_error           = 0 energy [paper]
+predict_outside = nothing

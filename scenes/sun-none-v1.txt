@@ -1,0 +1,3 @@
+# No sunlight: used by the paper worlds, where the books must balance without sun.
+version = none-v1
+sunlight_per_square = 0 units

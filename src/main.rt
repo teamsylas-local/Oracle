@@ -1,0 +1,2308 @@
+#![dialect(Rust)]
+
+use std::{env, fs, process};
+use std::fmt::Write;
+
+const UNIT: u64 = 1_048_576;
+const START_FOOD0: u64 = 10_486; // 0.01 energy, rounded to the nearest (10,485.76)
+const LIVING_COST: u64 = 10_486;
+/// Written out on the page as 10,486 units and used on purpose: a death is explained
+/// only if the creature had less than this at the moment it had to pay. Compared with
+/// this number, not with LIVING_COST, so a mistaken change to the living cost is still
+/// noticed by the deaths-unexplained count.
+const DEATH_CHECK_UNITS: u64 = 10_486;
+const SPLIT_THRESHOLD: u64 = 2 * UNIT;
+const WASTE_NUM: u64 = 655;
+const WASTE_DEN: u64 = 65_536;
+const SPREAD_DEN: u64 = 10;
+const DECAY_DEN: u64 = 1_000;
+const MOVE_DRAWS: u64 = 5;
+const PAUSE_STEPS: u64 = 50;
+const SETTLED_LAG: u64 = 200;
+
+const GRID_MAX: u64 = 4096;
+const STEPS_MAX: u64 = 1_000_000;
+const LIMIT_MAX: u64 = 10_000_000;
+const SUN_MAX: u64 = 1_000_000_000;
+const PCT_MAX: u64 = 100;
+
+const KINDS: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Creature {
+    id: u64,
+    kind: u64,
+    square: u64,
+    energy: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Grade {
+    Guess,
+    Paper,
+}
+
+#[derive(Debug, Clone)]
+struct Expect {
+    name: String,
+    unit: String,
+    low: Option<u64>,
+    high: Option<u64>,
+    never: bool,
+    grade: Option<Grade>,
+}
+
+#[derive(Debug, Clone)]
+struct Scene {
+    grid: u64,
+    seed: u64,
+    limit: u64,
+    steps: u64,
+    sun_file: String,
+    start: Vec<(u64, u64)>,
+    start_count: u64,
+    add_kind: Option<u64>,
+    add_pct: Option<u64>,
+    add_step: Option<u64>,
+    newcomer_energy: Option<u64>,
+    decay_off: bool,
+    start_food: Option<[u64; 4]>,
+    /// Flattened, row by row, four whole numbers per square. Some only when the
+    /// scene asks for `start_food_map`, which refuses to appear next to `start_food`.
+    start_food_map: Option<Vec<u64>>,
+    expects: Vec<Expect>,
+    predict_outside: Vec<String>,
+    /// True when the scene has a `predict_outside` line at all, whatever it says.
+    /// "nothing" is right only when the scene says so.
+    predict_outside_stated: bool,
+    // line numbers for the cross-field refusals, so the message names the right line
+    start_line: usize,
+    add_line: usize,
+    k3_expect_line: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+struct Sun {
+    version: String,
+    per_square: u64,
+    split: [u64; 4],
+}
+
+#[derive(Debug, Clone)]
+struct SimResult {
+    pop_series: Vec<u64>,
+    food_k3_series: Vec<u64>,
+    energy_error: i64,
+    final_creatures: Vec<Creature>,
+    final_food: [u64; 4],
+    /// Food at the end on every square, index `square * KINDS + food`.
+    final_square_food: Vec<u64>,
+    grid: u64,
+    /// Copy of the sun file's per-square number, for the settled_population scale.
+    sun_per_square: u64,
+    creature_energy: u64,
+    food_k3_at_add: Option<u64>,
+    add_step: Option<u64>,
+    paid_total: u64,
+    death_loss: u64,
+    decay_total: u64,
+    sun_total: u128,
+    refused_splits: u64,
+    refused_births: u64,
+    deaths: u64,
+    unexplained_deaths: u64,
+    unbalanced_steps: u64,
+    births: u64,
+    newcomers: u64,
+    first_limit_step: Option<u64>,
+    last_rise_step: Option<u64>,
+    settled_start: Option<u64>,
+    settled_mean: Option<u64>,
+    settled_count: Option<u64>,
+    peak: u64,
+    peak_step: u64,
+    biggest_change_rising: Option<f64>,
+    rising_change_step: Option<u64>,
+    biggest_change_settled: Option<f64>,
+    settled_change_step: Option<u64>,
+}
+
+struct Random {
+    state: u64,
+}
+
+impl Random {
+    fn new(seed: u64) -> Random {
+        Random { state: seed }
+    }
+
+    fn next(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// From 0 up to `limit`, which is not included.
+    fn below(&mut self, limit: u64) -> u64 {
+        if limit <= 1 {
+            return 0;
+        }
+        ((self.next() as u128 * limit as u128) >> 64) as u64
+    }
+}
+
+// ---------------------------------------------------------------- small helpers
+
+fn at(line: usize, why: String) -> String {
+    format!("line {}: {why}", line + 1)
+}
+
+fn parse_u64(line: usize, text: &str) -> Result<u64, String> {
+    text.parse::<u64>()
+        .map_err(|e| at(line, format!("'{text}': {e}")))
+}
+
+fn parse_kind(line: usize, text: &str) -> Result<u64, String> {
+    let bare = text.strip_prefix('g').unwrap_or(text);
+    let v = parse_u64(line, bare)?;
+    if v > 3 {
+        return Err(at(line, format!("kind must be 0..=3, got {v}")));
+    }
+    Ok(v)
+}
+
+fn parse_energy(line: usize, text: &str) -> Result<u64, String> {
+    let parts: Vec<&str> = text.split_whitespace().collect();
+    if parts.len() != 2 {
+        return Err(at(line, format!("expected 'NUMBER energy', got '{text}'")));
+    }
+    if parts[1] != "energy" {
+        return Err(at(line, format!("unclear or mixed units: expected 'energy', got '{}'", parts[1])));
+    }
+    let num = parts[0];
+    if num.contains('.') {
+        let (int_part, frac_part) = num.split_once('.').unwrap();
+        let int_val = parse_u64(line, int_part)?;
+        let frac_val = parse_u64(line, frac_part)?;
+        let frac_len = frac_part.len() as u32;
+        let mut denom: u128 = 1;
+        for _ in 0..frac_len {
+            denom *= 10;
+        }
+        let scaled = (frac_val as u128 * 2 * UNIT as u128 + denom / 2) / (2 * denom);
+        let result = int_val as u128 * UNIT as u128 + scaled;
+        if result > u64::MAX as u128 {
+            return Err(at(line, format!("'{text}' is too large")));
+        }
+        Ok(result as u64)
+    } else {
+        let int_val = parse_u64(line, num)?;
+        let result = int_val as u128 * UNIT as u128;
+        if result > u64::MAX as u128 {
+            return Err(at(line, format!("'{text}' is too large")));
+        }
+        Ok(result as u64)
+    }
+}
+
+fn parse_start(line: usize, text: &str) -> Result<Vec<(u64, u64)>, String> {
+    let trimmed = text.trim();
+    if trimmed == "none" || trimmed == "None" || trimmed == "NONE" {
+        // `start = none`: the world starts empty, with no creatures at all.
+        return Ok(Vec::new());
+    }
+    let mut result = Vec::new();
+    for part in text.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (kind_str, count_str) = part
+            .split_once(':')
+            .ok_or_else(|| at(line, format!("expected 'gN:COUNT', got '{part}'")))?;
+        let kind = parse_kind(line, kind_str.trim())?;
+        let count = parse_u64(line, count_str.trim())?;
+        if count > LIMIT_MAX {
+            return Err(at(line, format!("count {count} out of bounds (0..={LIMIT_MAX})")));
+        }
+        result.push((kind, count));
+    }
+    if result.is_empty() {
+        return Err(at(line, "start: no creatures given".to_string()));
+    }
+    Ok(result)
+}
+
+fn parse_add(line: usize, text: &str) -> Result<(u64, u64, u64), String> {
+    let toks: Vec<&str> = text.split_whitespace().collect();
+    if toks.is_empty() {
+        return Err(at(line, format!("expected 'gN:PCT% of population_before at step STEP', got '{text}'")));
+    }
+    let (kind_str, pct_part) = toks[0]
+        .split_once(':')
+        .ok_or_else(|| at(line, format!("expected 'gN:PCT%', got '{}'", toks[0])))?;
+    let kind = parse_kind(line, kind_str.trim())?;
+    if !pct_part.ends_with('%') {
+        return Err(at(line, format!("expected a percent, got '{pct_part}'")));
+    }
+    let pct_str = &pct_part[..pct_part.len() - 1];
+    let pct = parse_u64(line, pct_str)?;
+    if pct > PCT_MAX {
+        return Err(at(line, format!("percent {pct} out of bounds (0..={PCT_MAX})")));
+    }
+    let rest = toks[1..].join(" ");
+    if !rest.starts_with("of population_before") {
+        return Err(at(line, format!("unclear: expected 'of population_before at step STEP', got '{rest}'")));
+    }
+    let after = &rest["of population_before".len()..];
+    if !after.starts_with(" at step ") {
+        return Err(at(line, format!("unclear: expected ' at step STEP' after 'of population_before', got '{after}'")));
+    }
+    let step_str = &after[" at step ".len()..];
+    let step = parse_u64(line, step_str)?;
+    if step < 1 {
+        return Err(at(line, format!("step {step} out of bounds (1..=steps)")));
+    }
+    Ok((kind, pct, step))
+}
+
+fn parse_start_food(line: usize, text: &str) -> Result<[u64; 4], String> {
+    let entries: Vec<&str> = text.split(',').map(|e| e.trim()).filter(|e| !e.is_empty()).collect();
+    if entries.len() != 4 {
+        return Err(at(line, format!("start_food: expected 4 values, got {}", entries.len())));
+    }
+    let mut food = [0u64; 4];
+    let mut unit_words = 0;
+    for (j, entry) in entries.iter().enumerate() {
+        let toks: Vec<&str> = entry.split_whitespace().collect();
+        if toks.is_empty() {
+            return Err(at(line, format!("start_food: value {j} is empty")));
+        }
+        if toks.len() > 2 {
+            return Err(at(line, format!("start_food: value {j}: expected 'NUMBER' or 'NUMBER units', got '{entry}'")));
+        }
+        food[j] = parse_u64(line, toks[0])?;
+        if toks.len() == 2 {
+            let word = toks[1];
+            if word != "units" {
+                return Err(at(line, format!("start_food: unclear or mixed units: '{word}' (expected 'units')")));
+            }
+            unit_words += 1;
+        }
+    }
+    if unit_words == 0 {
+        return Err(at(line, "start_food: no unit given (expected 'units')".to_string()));
+    }
+    Ok(food)
+}
+
+/// `start_food_map`: exactly grid x grid entries separated by `;`, row by row, each
+/// with four whole numbers for foods 0 to 3, and one `units` at the end of the whole
+/// value. The numbers go straight into the books, so they are units.
+fn parse_start_food_map(line: usize, text: &str, cells: u64) -> Result<Vec<u64>, String> {
+    let trimmed = text.trim();
+    let mut words: Vec<&str> = trimmed.split_whitespace().collect();
+    let unit = match words.pop() {
+        Some(w) => w,
+        None => "",
+    };
+    if unit != "units" {
+        return Err(at(
+            line,
+            format!("start_food_map: unclear or mixed units (expected 'units', got '{unit}')"),
+        ));
+    }
+    if words.is_empty() {
+        return Err(at(line, "start_food_map: no entries given".to_string()));
+    }
+    let body = words.join(" ");
+    let entries: Vec<&str> = body.split(';').map(|e| e.trim()).filter(|e| !e.is_empty()).collect();
+    if entries.len() != cells as usize {
+        return Err(at(
+            line,
+            format!("start_food_map: expected {cells} entries (one per square, row by row), got {}", entries.len()),
+        ));
+    }
+    let mut out: Vec<u64> = Vec::with_capacity(cells as usize * KINDS);
+    for (i, entry) in entries.iter().enumerate() {
+        let nums: Vec<&str> = entry.split(',').map(|n| n.trim()).filter(|n| !n.is_empty()).collect();
+        if nums.len() != KINDS {
+            return Err(at(
+                line,
+                format!("start_food_map: entry {i} must have four whole numbers for foods 0 to 3, got {} ('{entry}')", nums.len()),
+            ));
+        }
+        for num in nums.iter() {
+            out.push(parse_u64(line, num)?);
+        }
+    }
+    Ok(out)
+}
+
+/// The exact end values version 5 added: single numbers, measured after the last step.
+/// Named by shape, so they are matched here instead of being listed one by one.
+/// `Some(unit)` when the name is one of them, `None` when it is not.
+fn exact_unit(name: &str) -> Option<&'static str> {
+    if let Some(rest) = name.strip_prefix("square_") {
+        if let Some(mid) = rest.strip_suffix("_end") {
+            // mid is "<row>_<col>_food_<k>"
+            let parts: Vec<&str> = mid.split('_').collect();
+            if parts.len() == 4 && parts[2] == "food" {
+                let k: u64 = parts[3].parse().unwrap_or(u64::MAX);
+                if k <= 3 {
+                    return Some("units");
+                }
+            }
+            return None;
+        }
+        return None;
+    }
+    if let Some(rest) = name.strip_prefix("creature_") {
+        if let Some(id_str) = rest.strip_suffix("_energy_end") {
+            let id: u64 = id_str.parse().unwrap_or(u64::MAX);
+            if id <= 1_000_000_000 {
+                return Some("units");
+            }
+            return None;
+        }
+        return None;
+    }
+    if let Some(rest) = name.strip_prefix("food_") {
+        if let Some(mid) = rest.strip_suffix("_end") {
+            let k: u64 = mid.parse().unwrap_or(u64::MAX);
+            if k <= 3 {
+                return Some("units");
+            }
+            return None;
+        }
+        return None;
+    }
+    match name {
+        "paid_to_live" => Some("units"),
+        "refused_splits" => Some("splits"),
+        "deaths_unexplained" => Some("deaths"),
+        _ => None,
+    }
+}
+
+/// Can this report measure `name`? The seven names on the page, plus the exact end
+/// values, which are recognised by shape rather than listed.
+fn is_known_expect(name: &str) -> bool {
+    matches!(
+        name,
+        "peak_population"
+            | "settled_population"
+            | "first_limit_touch"
+            | "biggest_change_rising"
+            | "biggest_change_settled"
+            | "food_k3_at_add"
+            | "energy_error"
+    ) || exact_unit(name).is_some()
+}
+
+fn expect_unit(name: &str) -> Option<&'static str> {
+    if is_known_expect(name) {
+        if let Some(unit) = exact_unit(name) {
+            return Some(unit);
+        }
+        match name {
+            "peak_population" | "settled_population" => Some("creatures"),
+            "first_limit_touch" => Some("step"),
+            "biggest_change_rising" | "biggest_change_settled" => Some("%"),
+            "food_k3_at_add" | "energy_error" => Some("energy"),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+fn needs_range(name: &str) -> bool {
+    matches!(
+        name,
+        "peak_population"
+            | "settled_population"
+            | "biggest_change_rising"
+            | "biggest_change_settled"
+            | "food_k3_at_add"
+    )
+}
+
+fn parse_expect(line: usize, name: &str, value: &str) -> Result<Expect, String> {
+    let mut tokens: Vec<&str> = value.split_whitespace().collect();
+    if tokens.is_empty() {
+        return Err(at(line, format!("expect {name}: empty value")));
+    }
+    let mut grade = None;
+    // Only treat the last token as a grade if it really is a [grade] bracket.
+    if let Some(last) = tokens.last() {
+        if (*last).starts_with('[') && (*last).ends_with(']') && (*last).len() > 2 {
+            let inner = (*last)[1..(*last).len() - 1].trim();
+            match inner {
+                "guess" => grade = Some(Grade::Guess),
+                "paper" => grade = Some(Grade::Paper),
+                other => {
+                    return Err(at(line, format!("expect {name}: unknown grade '{other}' (expected 'guess' or 'paper')")))
+                }
+            }
+            tokens.pop();
+        }
+    }
+    let want = expect_unit(name).ok_or_else(|| at(
+        line,
+        format!(
+            "expect '{name}': unknown expect (peak_population, settled_population, first_limit_touch, biggest_change_rising, biggest_change_settled, food_k3_at_add, energy_error, food_<k>_end, square_<row>_<col>_food_<k>_end, creature_<id>_energy_end, paid_to_live, refused_splits, deaths_unexplained)"
+        ),
+    ))?;
+    if tokens.is_empty() {
+        return Err(at(line, format!("expect {name}: no value after the grade")));
+    }
+    if tokens[0] == "never" {
+        if name != "first_limit_touch" {
+            return Err(at(line, format!("expect {name}: 'never' is only valid for first_limit_touch")));
+        }
+        return Ok(Expect {
+            name: name.to_string(),
+            unit: want.to_string(),
+            low: None,
+            high: None,
+            never: true,
+            grade,
+        });
+    }
+    if tokens.len() < 2 {
+        return Err(at(line, format!("expect {name}: expected 'NUMBER..NUMBER {want}', got '{value}'")));
+    }
+    if tokens[1] != want {
+        return Err(at(line, format!("expect {name}: unclear or mixed units: expected '{want}', got '{}'", tokens[1])));
+    }
+    let range = tokens[0];
+    let (low, high) = if range.contains("..") {
+        let (lo, hi) = range
+            .split_once("..")
+            .ok_or_else(|| at(line, format!("expect {name}: bad range '{range}'")))?;
+        let lo = parse_u64(line, lo)?;
+        let hi = parse_u64(line, hi)?;
+        if lo > hi {
+            return Err(at(line, format!("expect {name}: range {lo}..{hi} has low above high")));
+        }
+        (Some(lo), Some(hi))
+    } else {
+        let single = parse_u64(line, range)?;
+        if needs_range(name) {
+            return Err(at(
+                line,
+                format!("expect {name}: a graded number without a range, got '{single}'"),
+            ));
+        }
+        (Some(single), Some(single))
+    };
+    Ok(Expect {
+        name: name.to_string(),
+        unit: want.to_string(),
+        low,
+        high,
+        never: false,
+        grade,
+    })
+}
+
+// ---------------------------------------------------------------- loaders
+
+fn load_sun(path: &str) -> Result<Sun, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("can't read {path}: {e}"))?;
+
+    let mut version = None;
+    let mut per_square = None;
+    let mut split = [0u64; 4];
+    let mut any_split = false;
+
+    for (i, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (name, value) = line
+            .split_once('=')
+            .ok_or_else(|| at(i, format!("expected NAME = VALUE, got '{line}'")))?;
+        let name = name.trim();
+        let value = value.trim();
+        match name {
+            "version" => {
+                if version.is_some() {
+                    return Err(at(i, "version is already set".to_string()));
+                }
+                if value.is_empty() {
+                    return Err(at(i, "version is empty".to_string()));
+                }
+                version = Some(value.to_string());
+            }
+            "sunlight_per_square" => {
+                if per_square.is_some() {
+                    return Err(at(i, "sunlight_per_square is already set".to_string()));
+                }
+                let parts: Vec<&str> = value.split_whitespace().collect();
+                if parts.len() != 2 {
+                    return Err(at(i, format!("expected 'NUMBER units', got '{value}'")));
+                }
+                if parts[1] != "units" {
+                    return Err(at(i, format!("unclear or mixed units: expected 'units', got '{}'", parts[1])));
+                }
+                let v = parse_u64(i, parts[0])?;
+                if v > SUN_MAX {
+                    return Err(at(i, format!("sunlight_per_square {v} out of bounds (0..={SUN_MAX})")));
+                }
+                per_square = Some(v);
+            }
+            "split" => {
+                let parts: Vec<&str> = value.split(',').map(|p| p.trim()).filter(|p| !p.is_empty()).collect();
+                for part in parts {
+                    let (kind_str, amt_str) = part
+                        .split_once(':')
+                        .ok_or_else(|| at(i, format!("expected 'gK:AMOUNT' or 'K:AMOUNT', got '{part}'")))?;
+                    let kind = parse_kind(i, kind_str.trim())?;
+                    if split[kind as usize] != 0 {
+                        return Err(at(i, format!("kind {kind} is already in the split")));
+                    }
+                    let amt = parse_u64(i, amt_str.trim())?;
+                    if amt > SUN_MAX {
+                        return Err(at(i, format!("split amount {amt} out of bounds")));
+                    }
+                    split[kind as usize] = amt;
+                    any_split = true;
+                }
+            }
+            other => return Err(at(i, format!("unknown field '{other}'"))),
+        }
+    }
+
+    let version = version.ok_or_else(|| format!("{path}: version is missing"))?;
+    let per_square = per_square.ok_or_else(|| format!("{path}: sunlight_per_square is missing"))?;
+
+    if per_square > 0 && !any_split {
+        return Err(format!("{path}: sunlight_per_square is {per_square} but no split is given"));
+    }
+    if any_split {
+        let sum: u64 = split.iter().sum();
+        if sum != per_square {
+            return Err(format!("{path}: split sums to {sum}, but sunlight_per_square is {per_square}"));
+        }
+    }
+
+    Ok(Sun { version, per_square, split })
+}
+
+fn load_scene(path: &str) -> Result<Scene, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("can't read {path}: {e}"))?;
+
+    let mut grid: Option<u64> = None;
+    let mut seed: Option<u64> = None;
+    let mut limit: Option<u64> = None;
+    let mut steps: Option<u64> = None;
+    let mut sun_file: Option<String> = None;
+    let mut start: Option<Vec<(u64, u64)>> = None;
+    let mut add_kind: Option<u64> = None;
+    let mut add_pct: Option<u64> = None;
+    let mut add_step: Option<u64> = None;
+    let mut newcomer_energy: Option<u64> = None;
+    let mut decay_off = false;
+    let mut start_food: Option<[u64; 4]> = None;
+    // Kept as raw text so the map can be checked once `grid` is known, whatever
+    // order the lines come in.
+    let mut start_food_map_raw: Option<String> = None;
+    let mut start_food_map_line: Option<usize> = None;
+    let mut expects: Vec<Expect> = Vec::new();
+    let mut predict_outside: Vec<String> = Vec::new();
+    let mut predict_outside_stated = false;
+
+    // line numbers for the cross-field refusals
+    let mut start_line = 0usize;
+    let mut add_line = 0usize;
+    let mut k3_expect_line: Option<usize> = None;
+
+    for (i, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        if line.starts_with("expect ") {
+            let after = &line["expect ".len()..];
+            let (lhs, rhs) = after
+                .split_once('=')
+                .ok_or_else(|| at(i, format!("expected 'expect NAME = VALUE [GRADE]', got '{line}'")))?;
+            let name = lhs.trim().to_string();
+            let value = rhs.trim();
+            if expects.iter().any(|e| e.name == name) {
+                return Err(at(i, format!("expect '{name}' is already set")));
+            }
+            if name == "food_k3_at_add" {
+                k3_expect_line = Some(i);
+            }
+            let expect = parse_expect(i, &name, value)?;
+            expects.push(expect);
+            continue;
+        }
+
+        let (name, value) = line
+            .split_once('=')
+            .ok_or_else(|| at(i, format!("expected NAME = VALUE, got '{line}'")))?;
+        let name = name.trim();
+        let value = value.trim();
+
+        match name {
+            "grid" => {
+                if grid.is_some() {
+                    return Err(at(i, "grid is already set".to_string()));
+                }
+                let v = parse_u64(i, value)?;
+                if v < 1 || v > GRID_MAX {
+                    return Err(at(i, format!("grid {v} out of bounds (1..={GRID_MAX})")));
+                }
+                grid = Some(v);
+            }
+            "seed" => {
+                if seed.is_some() {
+                    return Err(at(i, "seed is already set".to_string()));
+                }
+                seed = Some(parse_u64(i, value)?);
+            }
+            "limit" => {
+                if limit.is_some() {
+                    return Err(at(i, "limit is already set".to_string()));
+                }
+                let v = parse_u64(i, value)?;
+                if v < 1 || v > LIMIT_MAX {
+                    return Err(at(i, format!("limit {v} out of bounds (1..={LIMIT_MAX})")));
+                }
+                limit = Some(v);
+            }
+            "steps" => {
+                if steps.is_some() {
+                    return Err(at(i, "steps is already set".to_string()));
+                }
+                let v = parse_u64(i, value)?;
+                if v < 1 || v > STEPS_MAX {
+                    return Err(at(i, format!("steps {v} out of bounds (1..={STEPS_MAX})")));
+                }
+                steps = Some(v);
+            }
+            "sun_file" => {
+                if sun_file.is_some() {
+                    return Err(at(i, "sun_file is already set".to_string()));
+                }
+                if value.is_empty() {
+                    return Err(at(i, "sun_file is empty".to_string()));
+                }
+                sun_file = Some(value.to_string());
+            }
+            "start" => {
+                if start.is_some() {
+                    return Err(at(i, "start is already set".to_string()));
+                }
+                start_line = i;
+                start = Some(parse_start(i, value)?);
+            }
+            "add" => {
+                if add_kind.is_some() {
+                    return Err(at(i, "add is already set".to_string()));
+                }
+                add_line = i;
+                let (kind, pct, step) = parse_add(i, value)?;
+                add_kind = Some(kind);
+                add_pct = Some(pct);
+                add_step = Some(step);
+            }
+            "newcomer_energy" => {
+                if newcomer_energy.is_some() {
+                    return Err(at(i, "newcomer_energy is already set".to_string()));
+                }
+                newcomer_energy = Some(parse_energy(i, value)?);
+            }
+            "decay" => {
+                if value != "off" {
+                    return Err(at(i, format!("decay only accepts 'off', got '{value}'")));
+                }
+                decay_off = true;
+            }
+            "start_food" => {
+                if start_food.is_some() {
+                    return Err(at(i, "start_food is already set".to_string()));
+                }
+                start_food = Some(parse_start_food(i, value)?);
+            }
+            "start_food_map" => {
+                if start_food_map_raw.is_some() {
+                    return Err(at(i, "start_food_map is already set".to_string()));
+                }
+                start_food_map_line = Some(i);
+                start_food_map_raw = Some(value.to_string());
+            }
+            "predict_outside" => {
+                if predict_outside_stated {
+                    return Err(at(i, "predict_outside is already set".to_string()));
+                }
+                predict_outside_stated = true;
+                if value.trim().eq_ignore_ascii_case("nothing") {
+                    // Muse writes `predict_outside = nothing`: no number is predicted outside.
+                    predict_outside = Vec::new();
+                    continue;
+                }
+                let parts: Vec<String> = value
+                    .split(',')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect();
+                if parts.is_empty() {
+                    return Err(at(i, "predict_outside: nothing listed".to_string()));
+                }
+                for p in &parts {
+                    if !is_known_expect(p) {
+                        return Err(at(i, format!("predict_outside: unknown expect '{p}' (the whole line may say 'nothing')")));
+                    }
+                }
+                predict_outside = parts;
+            }
+            other => return Err(at(i, format!("unknown field '{other}'"))),
+        }
+    }
+
+    let grid = grid.ok_or_else(|| format!("{path}: grid is missing"))?;
+    let seed = seed.ok_or_else(|| format!("{path}: seed is missing"))?;
+    let limit = limit.ok_or_else(|| format!("{path}: limit is missing"))?;
+    let steps = steps.ok_or_else(|| format!("{path}: steps is missing"))?;
+    let sun_file = sun_file.ok_or_else(|| format!("{path}: sun_file is missing"))?;
+    let start = start.ok_or_else(|| format!("{path}: start is missing"))?;
+
+    let start_count: u64 = start.iter().map(|(_, c)| *c).sum();
+    if start_count > limit {
+        return Err(at(start_line, format!("start puts {start_count} creatures, more than the limit {limit}")));
+    }
+    if let Some(step) = add_step {
+        if step > steps {
+            return Err(at(add_line, format!("add at step {step} is after the last step {steps}")));
+        }
+    }
+    if add_kind.is_some() && newcomer_energy.is_none() {
+        return Err("newcomer_energy is missing (an add needs it)".to_string());
+    }
+    if k3_expect_line.is_some() && add_kind.is_none() {
+        return Err(at(k3_expect_line.unwrap(), "expect food_k3_at_add without an add".to_string()));
+    }
+    if let Some(map_line) = start_food_map_line {
+        if start_food.is_some() {
+            return Err(at(map_line, "start_food_map and start_food: give only one of them".to_string()));
+        }
+    }
+    let start_food_map = match (start_food_map_raw, start_food_map_line) {
+        (Some(raw), Some(map_line)) => Some(parse_start_food_map(map_line, &raw, grid * grid)?),
+        _ => None,
+    };
+
+    Ok(Scene {
+        grid,
+        seed,
+        limit,
+        steps,
+        sun_file,
+        start,
+        start_count,
+        add_kind,
+        add_pct,
+        add_step,
+        newcomer_energy,
+        decay_off,
+        start_food,
+        start_food_map,
+        expects,
+        predict_outside,
+        predict_outside_stated,
+        start_line,
+        add_line,
+        k3_expect_line,
+    })
+}
+
+// ---------------------------------------------------------------- the world
+
+fn neighbour_square(grid: u64, square: u64, dir: u64) -> u64 {
+    let side = grid as usize;
+    let x = square as usize % side;
+    let y = square as usize / side;
+    match dir {
+        0 => ((x + side - 1) % side + y * side) as u64,
+        1 => ((x + 1) % side + y * side) as u64,
+        2 => (((y + side - 1) % side) * side + x) as u64,
+        _ => (((y + 1) % side) * side + x) as u64,
+    }
+}
+
+fn energy_sum(creatures: &[Creature]) -> u64 {
+    creatures.iter().map(|c| c.energy).sum()
+}
+
+fn food_sum(food: &[[u64; KINDS]]) -> u64 {
+    food.iter().map(|f| f.iter().sum::<u64>()).sum()
+}
+
+fn food_by_kind(food: &[[u64; KINDS]]) -> [u64; 4] {
+    let mut out = [0u64; 4];
+    for f in food {
+        for k in 0..KINDS {
+            out[k] += f[k];
+        }
+    }
+    out
+}
+
+/// The scale for the reader, and the only place it comes from. Sunlight over the
+/// whole grid, divided by the energy one creature pays to live, so the number and
+/// its unit are one derivation and cannot disagree: the divisor is a cost in units
+/// per step, the dividend is units, the answer is creatures. Rounded down.
+/// It is a scale, not an expectation, and no BROKEN category is made for it.
+fn creature_scale(grid: u64, sun_per_square: u64, living_cost: u64) -> (u64, &'static str) {
+    let sunlight: u128 = (grid as u128) * (grid as u128) * (sun_per_square as u128);
+    let creatures: u64 = (sunlight / living_cost as u128) as u64;
+    (creatures, "creatures")
+}
+
+/// Thousands separators, so the report can print 10,486 the way the page does
+/// without typing the commas next to the number.
+fn commas(n: u64) -> String {
+    let digits: Vec<char> = n.to_string().chars().rev().collect();
+    let mut out = String::new();
+    for (i, c) in digits.iter().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            out.push(',');
+        }
+        out.push(*c);
+    }
+    out.chars().rev().collect()
+}
+
+/// The largest step-to-step change of population, as a percent, and the step it happened at.
+fn biggest_change(pop: &[u64], start: usize, end: usize) -> Option<(f64, u64)> {
+    if start < 1 || end <= start || end > pop.len() {
+        return None;
+    }
+    let mut best = 0.0f64;
+    let mut best_step = start as u64;
+    let mut found = false;
+    for s in start..end {
+        let prev = pop[s - 1] as f64;
+        if prev > 0.0 {
+            let change = ((pop[s] as f64 - prev).abs() / prev) * 100.0;
+            if change > best {
+                best = change;
+                best_step = s as u64;
+            }
+            found = true;
+        }
+    }
+    if found {
+        Some((best, best_step))
+    } else {
+        None
+    }
+}
+
+fn run(scene: &Scene, sun: &Sun) -> SimResult {
+    let side = scene.grid as usize;
+    let cells = side * side;
+    let steps = scene.steps as usize;
+
+    let mut food = vec![[0u64; KINDS]; cells];
+    let mut creatures: Vec<Creature> = Vec::new();
+    let mut next_id = 0u64;
+
+    if let Some(sf) = scene.start_food {
+        // start_food puts its values on square 0; the rest of the grid starts empty.
+        food[0] = sf;
+    } else if let Some(map) = &scene.start_food_map {
+        // start_food_map gives every square, row by row, four whole numbers each.
+        for i in 0..cells {
+            for k in 0..KINDS {
+                food[i][k] = map[i * KINDS + k];
+            }
+        }
+    } else {
+        for i in 0..cells {
+            food[i][0] = START_FOOD0;
+        }
+    }
+
+    let mut rng = Random::new(scene.seed);
+    for &(kind, count) in &scene.start {
+        for _ in 0..count {
+            creatures.push(Creature {
+                id: next_id,
+                kind,
+                square: rng.below(cells as u64),
+                energy: UNIT,
+            });
+            next_id += 1;
+        }
+    }
+
+    let mut pop_series = vec![0u64; steps + 1];
+    pop_series[0] = creatures.len() as u64;
+    let mut food_k3_series = vec![0u64; steps + 1];
+    food_k3_series[0] = food.iter().map(|f| f[3]).sum();
+
+    let mut paid_total = 0u64;
+    let mut death_loss = 0u64;
+    let mut decay_total = 0u64;
+    let mut refused_splits = 0u64;
+    let mut refused_births = 0u64;
+    let mut deaths = 0u64;
+    let mut unexplained_deaths = 0u64;
+    let mut unbalanced_steps = 0u64;
+    let mut births = 0u64;
+    let mut newcomers = 0u64;
+    let mut first_limit_step: Option<u64> = None;
+    let mut food_k3_at_add: Option<u64> = None;
+
+    let initial_total: u128 = energy_sum(&creatures) as u128 + food_sum(&food) as u128;
+    let sun_total: u128 = sun.per_square as u128 * cells as u128 * steps as u128;
+    let sun_step: u128 = sun.per_square as u128 * cells as u128;
+
+    let mut best = pop_series[0];
+    let mut steps_since_high = 0u64;
+    let mut last_rise_step: Option<u64> = None;
+
+    for step in 1..=steps {
+        // --- snapshot the books and the step counters, before anything moves
+        let energy_before: u128 = energy_sum(&creatures) as u128 + food_sum(&food) as u128;
+        food_k3_series[step] = food.iter().map(|f| f[3]).sum();
+        let paid_start = paid_total;
+        let decay_start = decay_total;
+        let death_loss_start = death_loss;
+        let mut newcomer_step: u128 = 0;
+
+        // newcomers land at the start of the step, before the sun and everything else
+        if let (Some(kind), Some(pct), Some(add_step)) = (scene.add_kind, scene.add_pct, scene.add_step) {
+            if step as u64 == add_step {
+                food_k3_at_add = Some(food.iter().map(|f| f[3]).sum());
+                let pop_before = creatures.len() as u64;
+                let want = pop_before * pct / 100;
+                let room = scene.limit.saturating_sub(pop_before);
+                let n_new = if want < room { want } else { room };
+                refused_births += want - n_new;
+                let energy = scene.newcomer_energy.unwrap_or(0);
+                for _ in 0..n_new {
+                    creatures.push(Creature {
+                        id: next_id,
+                        kind,
+                        square: rng.below(cells as u64),
+                        energy,
+                    });
+                    next_id += 1;
+                }
+                newcomers += n_new;
+                newcomer_step = energy as u128 * n_new as u128;
+            }
+        }
+
+        // sun
+        for cell in 0..cells {
+            for k in 0..KINDS {
+                food[cell][k] += sun.split[k];
+            }
+        }
+
+        // spread: 10% to each of four neighbours, sender loses exactly what they get
+        let mut delta = vec![[0i64; KINDS]; cells];
+        for cell in 0..cells {
+            for k in 0..KINDS {
+                let give = food[cell][k] / SPREAD_DEN;
+                if give > 0 {
+                    for d in 0..4 {
+                        let nb = neighbour_square(scene.grid, cell as u64, d) as usize;
+                        delta[cell][k] -= give as i64;
+                        delta[nb][k] += give as i64;
+                    }
+                }
+            }
+        }
+        for cell in 0..cells {
+            for k in 0..KINDS {
+                let d = delta[cell][k];
+                if d > 0 {
+                    food[cell][k] += d as u64;
+                } else if d < 0 {
+                    food[cell][k] -= (-d) as u64;
+                }
+            }
+        }
+
+        // decay: 0.001 per step, the rounding taken at random from the seed
+        if !scene.decay_off {
+            for cell in 0..cells {
+                for k in 0..KINDS {
+                    let amount = food[cell][k] / DECAY_DEN;
+                    let remainder = food[cell][k] % DECAY_DEN;
+                    let extra = if remainder > 0 && rng.below(DECAY_DEN) < remainder {
+                        1
+                    } else {
+                        0
+                    };
+                    let decay = amount + extra;
+                    food[cell][k] -= decay;
+                    decay_total += decay;
+                }
+            }
+        }
+
+        // eat: each creature asks for up to half of the food of its kind on its square
+        let mut counts = vec![[0u64; KINDS]; cells];
+        for creature in &creatures {
+            counts[creature.square as usize][creature.kind as usize] += 1;
+        }
+
+        let mut got: Vec<u64> = vec![0; creatures.len()];
+        let mut taken = vec![[0u64; KINDS]; cells];
+        for (i, creature) in creatures.iter().enumerate() {
+            let cell = creature.square as usize;
+            let k = creature.kind as usize;
+            let store = food[cell][k];
+            let n = counts[cell][k];
+            if n == 0 || store == 0 {
+                continue;
+            }
+            let ask_each = store / 2;
+            if ask_each == 0 {
+                continue;
+            }
+            let total_ask = n as u128 * ask_each as u128;
+            let got_each = if total_ask > store as u128 {
+                (ask_each as u128 * store as u128 / total_ask) as u64
+            } else {
+                ask_each
+            };
+            got[i] = got_each;
+            taken[cell][k] += got_each;
+        }
+        for cell in 0..cells {
+            for k in 0..KINDS {
+                food[cell][k] -= taken[cell][k];
+            }
+        }
+        for (i, creature) in creatures.iter_mut().enumerate() {
+            creature.energy += got[i];
+        }
+
+        // leave waste: 655/65536 of own energy becomes the next kind's food
+        for creature in &mut creatures {
+            let waste = (creature.energy as u128 * WASTE_NUM as u128 / WASTE_DEN as u128) as u64;
+            creature.energy -= waste;
+            food[creature.square as usize][((creature.kind + 1) % 4) as usize] += waste;
+        }
+
+        // move, for free
+        for creature in &mut creatures {
+            let r = rng.below(MOVE_DRAWS);
+            if r > 0 {
+                creature.square = neighbour_square(scene.grid, creature.square, r - 1);
+            }
+        }
+
+        // pay to live, then die
+        let mut survivors = Vec::with_capacity(creatures.len());
+        for creature in creatures.iter() {
+            if creature.energy >= LIVING_COST {
+                let mut c = *creature;
+                c.energy -= LIVING_COST;
+                paid_total += LIVING_COST;
+                survivors.push(c);
+            } else {
+                deaths += 1;
+                death_loss += creature.energy;
+                // A death is explained only if the creature had less than 10,486 units
+                // at the moment it had to pay. Every other death counts, whether the
+                // books balance or not.
+                if creature.energy >= DEATH_CHECK_UNITS {
+                    unexplained_deaths += 1;
+                }
+            }
+        }
+        creatures = survivors;
+
+        // split if there is room; the last free places go to lowest energy,
+        // then lowest square, then lowest id
+        let mut eligible: Vec<(u64, u64, u64, usize)> = Vec::new();
+        for (i, c) in creatures.iter().enumerate() {
+            if c.energy >= SPLIT_THRESHOLD {
+                eligible.push((c.energy, c.square, c.id, i));
+            }
+        }
+        eligible.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1).then(a.2.cmp(&b.2))));
+
+        let mut n_free = scene.limit.saturating_sub(creatures.len() as u64);
+        let mut births_step = 0u64;
+        for item in eligible.iter() {
+            let energy = item.0;
+            let square = item.1;
+            let idx = item.3;
+            if n_free == 0 {
+                refused_splits += 1;
+                continue;
+            }
+            let child_energy = energy / 2;
+            creatures[idx].energy -= child_energy;
+            let kind = creatures[idx].kind;
+            creatures.push(Creature {
+                id: next_id,
+                kind,
+                square,
+                energy: child_energy,
+            });
+            next_id += 1;
+            n_free -= 1;
+            births_step += 1;
+        }
+        births += births_step;
+
+        pop_series[step] = creatures.len() as u64;
+
+        if creatures.len() as u64 >= scene.limit && first_limit_step.is_none() {
+            first_limit_step = Some(step as u64);
+        }
+
+        if pop_series[step] > best {
+            best = pop_series[step];
+            steps_since_high = 0;
+        } else {
+            steps_since_high += 1;
+            if steps_since_high == PAUSE_STEPS && last_rise_step.is_none() {
+                last_rise_step = Some(step as u64);
+            }
+        }
+
+        // --- per-step books balance: the only thing that may change the total is
+        //     newcomers, sun, paying to live, decay and the energy lost with deaths.
+        //     A step that does not add up gets a count of its own. It is not the
+        //     deaths-unexplained count: that comes from the energy each creature had
+        //     at the moment it had to pay.
+        let energy_after: u128 = energy_sum(&creatures) as u128 + food_sum(&food) as u128;
+        let paid_step = paid_total - paid_start;
+        let decay_step = decay_total - decay_start;
+        let death_step = death_loss - death_loss_start;
+        let expected_net: i128 =
+            newcomer_step as i128 + sun_step as i128 - paid_step as i128 - decay_step as i128 - death_step as i128;
+        let actual_net: i128 = energy_after as i128 - energy_before as i128;
+        if actual_net != expected_net {
+            unbalanced_steps += 1;
+        }
+    }
+
+    let final_food = food_by_kind(&food);
+    let mut final_square_food: Vec<u64> = vec![0; cells * KINDS];
+    for i in 0..cells {
+        for k in 0..KINDS {
+            final_square_food[i * KINDS + k] = food[i][k];
+        }
+    }
+    let creature_energy = energy_sum(&creatures);
+    let final_total: u128 = creature_energy as u128 + food_sum(&food) as u128;
+    let expected_total =
+        initial_total + sun_total + (scene.newcomer_energy.unwrap_or(0) as u128) * newcomers as u128;
+    let actual_total =
+        final_total + paid_total as u128 + decay_total as u128 + death_loss as u128;
+
+    let energy_error: i64 = if expected_total > actual_total {
+        (expected_total - actual_total) as i64
+    } else {
+        -((actual_total - expected_total) as i64)
+    };
+
+    let settled_start: Option<u64> = last_rise_step.map(|r| r + SETTLED_LAG);
+    let settled_reached = match settled_start {
+        Some(s) => s <= scene.steps,
+        None => false,
+    };
+    let (settled_mean, settled_count) = if settled_reached {
+        let s = settled_start.unwrap() as usize;
+        let sum: u64 = pop_series[s..].iter().sum();
+        let count = scene.steps - s as u64 + 1;
+        (Some(sum / count), Some(count))
+    } else {
+        (None, None)
+    };
+
+    // If the pause rule never fires, the rising phase is the whole run.
+    let rising_end: u64 = match last_rise_step {
+        Some(r) => r,
+        None => scene.steps,
+    };
+    let rising: Option<(f64, u64)> = biggest_change(&pop_series, 1, rising_end as usize + 1);
+    let biggest_change_rising = match rising {
+        Some((v, _)) => Some(v),
+        None => None,
+    };
+    let rising_change_step = match rising {
+        Some((_, s)) => Some(s),
+        None => None,
+    };
+    let settled: Option<(f64, u64)> = match settled_start {
+        Some(s) => biggest_change(&pop_series, s as usize, steps + 1),
+        None => None,
+    };
+    let biggest_change_settled = match settled {
+        Some((v, _)) => Some(v),
+        None => None,
+    };
+    let settled_change_step = match settled {
+        Some((_, s)) => Some(s),
+        None => None,
+    };
+
+    let peak = match pop_series.iter().max() {
+        Some(&v) => v,
+        None => 0,
+    };
+    let peak_step = pop_series.iter().position(|&x| x == peak).unwrap_or(0) as u64;
+
+    SimResult {
+        pop_series,
+        food_k3_series,
+        energy_error,
+        final_creatures: creatures,
+        final_food,
+        final_square_food,
+        grid: scene.grid,
+        sun_per_square: sun.per_square,
+        creature_energy,
+        food_k3_at_add,
+        add_step: scene.add_step,
+        paid_total,
+        death_loss,
+        decay_total,
+        sun_total,
+        refused_splits,
+        refused_births,
+        deaths,
+        unexplained_deaths,
+        unbalanced_steps,
+        births,
+        newcomers,
+        first_limit_step,
+        last_rise_step,
+        settled_start,
+        settled_mean,
+        settled_count,
+        peak,
+        peak_step,
+        biggest_change_rising,
+        rising_change_step,
+        biggest_change_settled,
+        settled_change_step,
+    }
+}
+
+// ---------------------------------------------------------------- the report
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Checked,
+    Outside,
+    Uncovered,
+    Broken,
+}
+
+#[derive(Debug, Clone)]
+struct ExpectCheck {
+    name: String,
+    verdict: Verdict,
+    measured: String,
+    range_text: String,
+    low: Option<u64>,
+    high: Option<u64>,
+    detail: String,
+    grade_text: String,
+}
+
+fn range_text(e: &Expect) -> String {
+    if e.never {
+        return "never".to_string();
+    }
+    let low = e.low.unwrap_or(0);
+    let high = e.high.unwrap_or(0);
+    format!("{low}..{high} {}", e.unit)
+}
+
+fn grade_text(e: &Expect) -> String {
+    match e.grade {
+        Some(Grade::Guess) => " [guess]".to_string(),
+        Some(Grade::Paper) => " [paper]".to_string(),
+        None => String::new(),
+    }
+}
+
+fn u64_in_range(v: u64, low: u64, high: u64) -> bool {
+    v >= low && v <= high
+}
+
+fn f64_in_range(v: f64, low: u64, high: u64) -> bool {
+    v >= low as f64 && v <= high as f64
+}
+
+/// One exact end value: `food_<k>_end`, `square_<row>_<col>_food_<k>_end`,
+/// `creature_<id>_energy_end`, `paid_to_live`, `refused_splits`,
+/// `deaths_unexplained`. A number that cannot be found at the end is outside, and
+/// says "absent".
+fn check_exact(
+    scene: &Scene,
+    r: &SimResult,
+    name: &str,
+    unit: &str,
+    low: Option<u64>,
+    high: Option<u64>,
+    rt: String,
+    gt: String,
+) -> ExpectCheck {
+    let mut value: Option<u64> = None;
+    let mut detail = String::new();
+
+    if let Some(rest) = name.strip_prefix("square_") {
+        let parts: Vec<&str> = rest.split('_').collect();
+        let row: u64 = parts.first().and_then(|p| p.parse().ok()).unwrap_or(u64::MAX);
+        let col: u64 = parts.get(1).and_then(|p| p.parse().ok()).unwrap_or(u64::MAX);
+        let k: u64 = parts.get(3).and_then(|p| p.parse().ok()).unwrap_or(u64::MAX);
+        if row < scene.grid && col < scene.grid && k < KINDS as u64 {
+            let at = (row * scene.grid + col) as usize * KINDS + k as usize;
+            value = Some(r.final_square_food[at]);
+            detail = format!("food {k} on square {row}_{col}");
+        } else {
+            detail = format!(
+                "the grid is {} x {}, so square {row}_{col} with food {k} does not exist",
+                scene.grid, scene.grid
+            );
+        }
+    } else if let Some(rest) = name.strip_prefix("creature_") {
+        let id: u64 = rest.split('_').next().and_then(|p| p.parse().ok()).unwrap_or(u64::MAX);
+        match r.final_creatures.iter().find(|c| c.id == id) {
+            Some(c) => {
+                value = Some(c.energy);
+                detail = format!(
+                    "creature {id}: kind g{}, square {}, {} energy",
+                    c.kind, c.square, c.energy as f64 / UNIT as f64
+                );
+            }
+            None => detail = format!("creature {id} is not alive at the end"),
+        }
+    } else if let Some(rest) = name.strip_prefix("food_") {
+        let k: u64 = rest.split('_').next().and_then(|p| p.parse().ok()).unwrap_or(u64::MAX);
+        if k < KINDS as u64 {
+            value = Some(r.final_food[k as usize]);
+            detail = format!("food {k} over all {} squares", scene.grid * scene.grid);
+        }
+    } else {
+        match name {
+            "paid_to_live" => {
+                value = Some(r.paid_total);
+                detail = "the total from the books".to_string();
+            }
+            "refused_splits" => {
+                value = Some(r.refused_splits);
+                detail = "creatures with at least 2.0 energy and no free place".to_string();
+            }
+            "deaths_unexplained" => {
+                value = Some(r.unexplained_deaths);
+                let steps_word = if r.unbalanced_steps == 1 { "step" } else { "steps" };
+                detail = format!(
+                    "{} deaths in the whole run, {} of them with {} units or more at the moment of paying; {} {} where the books did not balance, which is its own line and is not counted here",
+                    r.deaths, r.unexplained_deaths, DEATH_CHECK_UNITS, r.unbalanced_steps, steps_word
+                );
+            }
+            _ => {}
+        }
+    }
+
+    let (verdict, measured, why) = match value {
+        Some(v) => {
+            let lo = low.unwrap_or(0);
+            let hi = high.unwrap_or(0);
+            let inside = u64_in_range(v, lo, hi);
+            let word = if inside {
+                "inside the range".to_string()
+            } else {
+                format!("{} {} is outside {}..{}", v, unit, lo, hi)
+            };
+            let v_out = if inside { Verdict::Checked } else { Verdict::Outside };
+            (v_out, format!("{v} {unit}"), format!("{word} ({detail})"))
+        }
+        None => (
+            Verdict::Outside,
+            "absent".to_string(),
+            format!("{detail}; an absent number is outside and says so"),
+        ),
+    };
+
+    ExpectCheck {
+        name: name.to_string(),
+        verdict,
+        measured,
+        range_text: rt,
+        low,
+        high,
+        detail: why,
+        grade_text: gt,
+    }
+}
+
+fn check_one(scene: &Scene, r: &SimResult, e: &Expect) -> ExpectCheck {
+    let name = e.name.clone();
+    let rt = range_text(e);
+    let gt = grade_text(e);
+    let low = e.low;
+    let high = e.high;
+
+    // The exact end values are single numbers, not series, so they are checked by
+    // shape and never need a window of steps around them.
+    if let Some(unit) = exact_unit(&name) {
+        return check_exact(scene, r, &name, unit, low, high, rt, gt);
+    }
+
+    match name.as_str() {
+        "energy_error" => {
+            if r.energy_error == 0 {
+                ExpectCheck {
+                    name,
+                    verdict: Verdict::Checked,
+                    measured: "0 energy".to_string(),
+                    range_text: rt,
+                    low,
+                    high,
+                    detail: "the books balance: expected minus actual is 0".to_string(),
+                    grade_text: gt,
+                }
+            } else {
+                ExpectCheck {
+                    name,
+                    verdict: Verdict::Broken,
+                    measured: format!("{} energy ({} units)", r.energy_error as f64 / UNIT as f64, r.energy_error),
+                    range_text: rt,
+                    low,
+                    high,
+                    detail: "energy error is not 0".to_string(),
+                    grade_text: gt,
+                }
+            }
+        }
+        "first_limit_touch" => {
+            if e.never {
+                match r.first_limit_step {
+                    None => ExpectCheck {
+                        name,
+                        verdict: Verdict::Checked,
+                        measured: "never".to_string(),
+                        range_text: rt,
+                        low,
+                        high,
+                        detail: "the limit was never reached".to_string(),
+                        grade_text: gt,
+                    },
+                    Some(step) => ExpectCheck {
+                        name,
+                        verdict: Verdict::Outside,
+                        measured: format!("step {step}"),
+                        range_text: rt,
+                        low,
+                        high,
+                        detail: format!("the limit was reached at step {step}"),
+                        grade_text: gt,
+                    },
+                }
+            } else {
+                match r.first_limit_step {
+                    None => ExpectCheck {
+                        name,
+                        verdict: Verdict::Uncovered,
+                        measured: "never".to_string(),
+                        range_text: rt,
+                        low,
+                        high,
+                        detail: "no step reached the limit, so the range was never exercised".to_string(),
+                        grade_text: gt,
+                    },
+                    Some(step) => {
+                        let lo = low.unwrap_or(0);
+                        let hi = high.unwrap_or(0);
+                        if u64_in_range(step, lo, hi) {
+                            ExpectCheck {
+                                name,
+                                verdict: Verdict::Checked,
+                                measured: format!("step {step}"),
+                                range_text: rt,
+                                low,
+                                high,
+                                detail: "inside the range".to_string(),
+                                grade_text: gt,
+                            }
+                        } else {
+                            ExpectCheck {
+                                name,
+                                verdict: Verdict::Outside,
+                                measured: format!("step {step}"),
+                                range_text: rt,
+                                low,
+                                high,
+                                detail: format!("step {step} is outside {lo}..{hi}"),
+                                grade_text: gt,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "peak_population" => {
+            let last10 = scene.steps * 9 / 10;
+            // A world with no creatures at all has no peak step to locate, so step 0
+            // is reported and the last-10% rule is not applied to it.
+            let peak_late = r.peak > 0 && r.peak_step >= last10;
+            if peak_late {
+                ExpectCheck {
+                    name,
+                    verdict: Verdict::Uncovered,
+                    measured: format!("{} at step {}", r.peak, r.peak_step),
+                    range_text: rt,
+                    low,
+                    high,
+                    detail: format!("the peak is in the last 10% of steps (from step {last10})"),
+                    grade_text: gt,
+                }
+            } else {
+                let lo = low.unwrap_or(0);
+                let hi = high.unwrap_or(0);
+                if u64_in_range(r.peak, lo, hi) {
+                    ExpectCheck {
+                        name,
+                        verdict: Verdict::Checked,
+                        measured: format!("{} at step {}", r.peak, r.peak_step),
+                        range_text: rt,
+                        low,
+                        high,
+                        detail: "inside the range".to_string(),
+                        grade_text: gt,
+                    }
+                } else {
+                    ExpectCheck {
+                        name,
+                        verdict: Verdict::Outside,
+                        measured: format!("{} at step {}", r.peak, r.peak_step),
+                        range_text: rt,
+                        low,
+                        high,
+                        detail: format!("{} is outside {lo}..{hi}", r.peak),
+                        grade_text: gt,
+                    }
+                }
+            }
+        }
+        "settled_population" => {
+            // The scale for the reader, not an expectation. Number and unit come from
+            // one derivation, creature_scale(), so nothing can label the figure with a
+            // wrong unit. Rounded down, labelled [paper]. Being below it is not
+            // "outside".
+            let (scale, scale_unit) = creature_scale(scene.grid, r.sun_per_square, LIVING_COST);
+            let scale_text = format!(
+                "; scale [paper]: {} x {} x {} / {} = {} {}, rounded down",
+                scene.grid, scene.grid, r.sun_per_square, commas(LIVING_COST), scale, scale_unit
+            );
+            match r.settled_mean {
+                Some(v) => {
+                    let lo = low.unwrap_or(0);
+                    let hi = high.unwrap_or(0);
+                    if u64_in_range(v, lo, hi) {
+                        ExpectCheck {
+                            name,
+                            verdict: Verdict::Checked,
+                            measured: v.to_string(),
+                            range_text: rt,
+                            low,
+                            high,
+                            detail: format!(
+                                "inside the range (mean over {} steps){}",
+                                r.settled_count.unwrap_or(0),
+                                scale_text
+                            ),
+                            grade_text: gt,
+                        }
+                    } else {
+                        ExpectCheck {
+                            name,
+                            verdict: Verdict::Outside,
+                            measured: v.to_string(),
+                            range_text: rt,
+                            low,
+                            high,
+                            detail: format!(
+                                "{} is outside {lo}..{hi} (mean over {} steps){}",
+                                v,
+                                r.settled_count.unwrap_or(0),
+                                scale_text
+                            ),
+                            grade_text: gt,
+                        }
+                    }
+                }
+                None => ExpectCheck {
+                    name,
+                    verdict: Verdict::Uncovered,
+                    measured: "not reached".to_string(),
+                    range_text: rt,
+                    low,
+                    high,
+                    detail: format!("the settled rule never fired, so there is no settled mean{}", scale_text),
+                    grade_text: gt,
+                },
+            }
+        }
+        "biggest_change_rising" => match r.biggest_change_rising {
+            Some(v) => {
+                let lo = low.unwrap_or(0);
+                let hi = high.unwrap_or(0);
+                if f64_in_range(v, lo, hi) {
+                    ExpectCheck {
+                        name,
+                        verdict: Verdict::Checked,
+                        measured: format!("{:.1}", v),
+                        range_text: rt,
+                        low,
+                        high,
+                        detail: "inside the range".to_string(),
+                        grade_text: gt,
+                    }
+                } else {
+                    ExpectCheck {
+                        name,
+                        verdict: Verdict::Outside,
+                        measured: format!("{:.1}", v),
+                        range_text: rt,
+                        low,
+                        high,
+                        detail: format!("{:.1} is outside {lo}..{hi}", v),
+                        grade_text: gt,
+                    }
+                }
+            }
+            None => ExpectCheck {
+                name,
+                verdict: Verdict::Uncovered,
+                measured: "no steps to compare".to_string(),
+                range_text: rt,
+                low,
+                high,
+                detail: "no change could be measured".to_string(),
+                grade_text: gt,
+            },
+        },
+        "biggest_change_settled" => match r.biggest_change_settled {
+            Some(v) => {
+                let lo = low.unwrap_or(0);
+                let hi = high.unwrap_or(0);
+                if f64_in_range(v, lo, hi) {
+                    ExpectCheck {
+                        name,
+                        verdict: Verdict::Checked,
+                        measured: format!("{:.1}", v),
+                        range_text: rt,
+                        low,
+                        high,
+                        detail: "inside the range".to_string(),
+                        grade_text: gt,
+                    }
+                } else {
+                    ExpectCheck {
+                        name,
+                        verdict: Verdict::Outside,
+                        measured: format!("{:.1}", v),
+                        range_text: rt,
+                        low,
+                        high,
+                        detail: format!("{:.1} is outside {lo}..{hi}", v),
+                        grade_text: gt,
+                    }
+                }
+            }
+            None => ExpectCheck {
+                name,
+                verdict: Verdict::Uncovered,
+                measured: "not reached".to_string(),
+                range_text: rt,
+                low,
+                high,
+                detail: "the settled part of the run does not exist".to_string(),
+                grade_text: gt,
+            },
+        },
+        "food_k3_at_add" => match r.food_k3_at_add {
+            Some(units) => {
+                let energy_f = units as f64 / UNIT as f64;
+                let lo = low.unwrap_or(0);
+                let hi = high.unwrap_or(0);
+                if f64_in_range(energy_f, lo, hi) {
+                    ExpectCheck {
+                        name,
+                        verdict: Verdict::Checked,
+                        measured: format!("{:.1} energy ({} units)", energy_f, units),
+                        range_text: rt,
+                        low,
+                        high,
+                        detail: "inside the range".to_string(),
+                        grade_text: gt,
+                    }
+                } else {
+                    ExpectCheck {
+                        name,
+                        verdict: Verdict::Outside,
+                        measured: format!("{:.1} energy ({} units)", energy_f, units),
+                        range_text: rt,
+                        low,
+                        high,
+                        detail: format!("{:.1} energy is outside {lo}..{hi} energy", energy_f),
+                        grade_text: gt,
+                    }
+                }
+            }
+            None => ExpectCheck {
+                name,
+                verdict: Verdict::Uncovered,
+                measured: "no add".to_string(),
+                range_text: rt,
+                low,
+                high,
+                detail: "the scene has no add, so there is no food_k3_at_add".to_string(),
+                grade_text: gt,
+            },
+        },
+        _ => ExpectCheck {
+            name,
+            verdict: Verdict::Uncovered,
+            measured: "?".to_string(),
+            range_text: rt,
+            low,
+            high,
+            detail: "unknown expect name".to_string(),
+            grade_text: gt,
+        },
+    }
+}
+
+/// The ten steps around `step`, clipped to the run so a short run cannot panic.
+fn window_around(r: &SimResult, step: u64) -> String {
+    let len = r.pop_series.len();
+    let len_u = len as u64;
+    if len == 0 {
+        return String::new();
+    }
+    let lo = step.saturating_sub(5);
+    let hi = if step + 5 >= len_u { len_u - 1 } else { step + 5 };
+    let mut s = String::new();
+    let mut i = lo;
+    while i <= hi {
+        writeln!(s, "    step {}: population {}", i, r.pop_series[i as usize]).unwrap();
+        i += 1;
+    }
+    s
+}
+
+/// The ten steps around `step` for food 3, in energy and units.
+fn window_around_food_k3(r: &SimResult, step: u64) -> String {
+    let len = r.food_k3_series.len();
+    let len_u = len as u64;
+    if len == 0 {
+        return String::new();
+    }
+    let lo = step.saturating_sub(5);
+    let hi = if step + 5 >= len_u { len_u - 1 } else { step + 5 };
+    let mut s = String::new();
+    let mut i = lo;
+    while i <= hi {
+        let units = r.food_k3_series[i as usize];
+        writeln!(
+            s,
+            "    step {}: food 3 {} energy ({} units)",
+            i,
+            units as f64 / UNIT as f64,
+            units
+        )
+        .unwrap();
+        i += 1;
+    }
+    s
+}
+
+/// For a peak above the range: the first step that goes above the high bound.
+fn first_step_over_high(r: &SimResult, high: u64) -> Option<u64> {
+    for (i, &v) in r.pop_series.iter().enumerate() {
+        if v > high {
+            return Some(i as u64);
+        }
+    }
+    None
+}
+
+/// For a peak below the range: the first step that goes below the low bound.
+fn first_step_under_low(r: &SimResult, low: u64) -> Option<u64> {
+    for (i, &v) in r.pop_series.iter().enumerate() {
+        if v < low {
+            return Some(i as u64);
+        }
+    }
+    None
+}
+
+fn join_names(names: &[String]) -> String {
+    if names.is_empty() {
+        return "(none)".to_string();
+    }
+    names.join(", ")
+}
+
+fn render(
+    path: &str,
+    scene: &Scene,
+    sun: &Sun,
+    r: &SimResult,
+    broken: &[String],
+    checks: &[ExpectCheck],
+) -> String {
+    let mut out = String::new();
+    let cells: u64 = scene.grid * scene.grid;
+
+    // ---- counts
+    let mut n_outside = 0usize;
+    let mut n_uncov = 0usize;
+    let mut checked_names: Vec<String> = Vec::new();
+    let mut uncov_names: Vec<String> = Vec::new();
+    let mut outside_names: Vec<String> = Vec::new();
+    for c in checks.iter() {
+        match c.verdict {
+            Verdict::Checked => checked_names.push(c.name.clone()),
+            Verdict::Outside => {
+                n_outside += 1;
+                outside_names.push(c.name.clone());
+            }
+            Verdict::Uncovered => {
+                n_uncov += 1;
+                uncov_names.push(c.name.clone());
+            }
+            // Broken verdicts are only ever the energy error, which is already
+            // counted once in the `broken` list, so it is not added again here.
+            Verdict::Broken => {}
+        }
+    }
+    let n_broken = broken.len();
+
+    // ---- headline: the counts line comes first, as on the page
+    writeln!(out, "{} broken, {} outside, {} uncovered", n_broken, n_outside, n_uncov).unwrap();
+    writeln!(out, "").unwrap();
+    writeln!(out, "scene: {path}").unwrap();
+    writeln!(
+        out,
+        "not Kinmere: this is a toy world. Nothing in this report shows that anything is true in Kinmere."
+    )
+    .unwrap();
+    writeln!(out, "").unwrap();
+
+    // ---- costs
+    writeln!(out, "costs: v1").unwrap();
+    writeln!(out, "  eat: each creature asks for up to half of the food of its kind on its square").unwrap();
+    writeln!(
+        out,
+        "  leave waste: 655/65536 of own energy becomes the next kind's food"
+    )
+    .unwrap();
+    writeln!(out, "  pay to live: {} units (0.01 energy) per step", LIVING_COST).unwrap();
+    writeln!(out, "  split at 2.0 energy; the child gets half, rounded down; start at 1.0 energy").unwrap();
+    writeln!(out, "").unwrap();
+
+    // ---- world
+    writeln!(out, "world").unwrap();
+    writeln!(
+        out,
+        "  grid {} x {} ({} squares), seed {}, limit {}, steps {}",
+        scene.grid, scene.grid, cells, scene.seed, scene.limit, scene.steps
+    )
+    .unwrap();
+    writeln!(out, "  sun file: {} (version {})", scene.sun_file, sun.version).unwrap();
+    writeln!(
+        out,
+        "  sunlight: {} units per square per step; split: food 0 {}, food 1 {}, food 2 {}, food 3 {}",
+        sun.per_square, sun.split[0], sun.split[1], sun.split[2], sun.split[3]
+    )
+    .unwrap();
+    if r.sun_total > u64::MAX as u128 {
+        writeln!(out, "  total sunlight over the run: too large to print").unwrap();
+    } else {
+        writeln!(out, "  total sunlight over the run: {} units", r.sun_total as u64).unwrap();
+    }
+    writeln!(out, "  start: {} creatures", scene.start_count).unwrap();
+    if let Some(sf) = scene.start_food {
+        writeln!(out, "  start food: {}, {}, {}, {} units on square 0", sf[0], sf[1], sf[2], sf[3]).unwrap();
+    } else if let Some(map) = &scene.start_food_map {
+        let squares: u64 = scene.grid * scene.grid;
+        let mut by_kind = [0u64; 4];
+        for i in 0..squares as usize {
+            for k in 0..KINDS {
+                by_kind[k] += map[i * KINDS + k];
+            }
+        }
+        writeln!(out, "  start food: a map of all {squares} squares, row by row").unwrap();
+        writeln!(
+            out,
+            "    food 0 {}, food 1 {}, food 2 {}, food 3 {} units",
+            by_kind[0], by_kind[1], by_kind[2], by_kind[3]
+        )
+        .unwrap();
+    } else {
+        writeln!(
+            out,
+            "  start food: {} units of food 0 per square (0.01 energy), the rest 0",
+            START_FOOD0
+        )
+        .unwrap();
+    }
+    if let (Some(kind), Some(pct), Some(step)) = (scene.add_kind, scene.add_pct, scene.add_step) {
+        writeln!(
+            out,
+            "  add: g{}: {}% of population_before at step {}, rounded down",
+            kind, pct, step
+        )
+        .unwrap();
+        if let Some(ne) = scene.newcomer_energy {
+            writeln!(out, "  newcomer_energy: {} energy = {} units each", ne as f64 / UNIT as f64, ne).unwrap();
+        }
+    } else {
+        writeln!(out, "  add: none").unwrap();
+    }
+    writeln!(out, "  decay: {}", if scene.decay_off { "off" } else { "0.001 per step, rounded at random from the seed" }).unwrap();
+    writeln!(out, "  movement: a random neighbour or stay, free").unwrap();
+    if !scene.predict_outside_stated {
+        writeln!(out, "  predict_outside: not stated").unwrap();
+    } else if scene.predict_outside.is_empty() {
+        writeln!(out, "  predict_outside: nothing").unwrap();
+    } else {
+        writeln!(out, "  predict_outside: {}", join_names(&scene.predict_outside)).unwrap();
+    }
+    writeln!(out, "").unwrap();
+
+    // ---- books
+    let final_food_total: u64 = r.final_food.iter().sum();
+    writeln!(out, "books (units)").unwrap();
+    writeln!(out, "  sunlight added:          {}", r.sun_total as u64).unwrap();
+    writeln!(
+        out,
+        "  newcomers brought:      {} ({} newcomers)",
+        scene.newcomer_energy.unwrap_or(0) * r.newcomers,
+        r.newcomers
+    )
+    .unwrap();
+    writeln!(out, "  paid to live:            {}", r.paid_total).unwrap();
+    writeln!(out, "  decay removed:           {}", r.decay_total).unwrap();
+    writeln!(out, "  lost with deaths:        {}", r.death_loss).unwrap();
+    writeln!(
+        out,
+        "  energy at end:          {} ({} in creatures, {} in food)",
+        r.creature_energy + final_food_total,
+        r.creature_energy,
+        final_food_total
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  food at end:            food 0 {}, food 1 {}, food 2 {}, food 3 {}",
+        r.final_food[0], r.final_food[1], r.final_food[2], r.final_food[3]
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  energy_error:           {} units = {} energy (expected minus actual)",
+        r.energy_error,
+        r.energy_error as f64 / UNIT as f64
+    )
+    .unwrap();
+    if r.final_creatures.len() <= 8 {
+        writeln!(out, "  each creature (the world is small enough to list)").unwrap();
+        for c in r.final_creatures.iter() {
+            writeln!(
+                out,
+                "    creature {}: kind g{} square {} energy {} ({} energy)",
+                c.id, c.kind, c.square, c.energy, c.energy as f64 / UNIT as f64
+            )
+            .unwrap();
+        }
+    }
+    writeln!(out, "").unwrap();
+
+    // ---- population
+    let last_pop = r.pop_series[r.pop_series.len() - 1];
+    let mut kind_counts = [0u64; 4];
+    for c in r.final_creatures.iter() {
+        kind_counts[c.kind as usize] += 1;
+    }
+
+    writeln!(out, "population").unwrap();
+    writeln!(
+        out,
+        "  start {}, peak {} at step {}, end {}",
+        r.pop_series[0], r.peak, r.peak_step, last_pop
+    )
+    .unwrap();
+    match r.last_rise_step {
+        Some(s) => writeln!(out, "  last_rise_step: {}", s).unwrap(),
+        None => writeln!(out, "  last_rise_step: none (no 50-step pause in the whole run)").unwrap(),
+    }
+    match r.settled_start {
+        Some(s) => {
+            if s <= scene.steps {
+                writeln!(out, "  settled from step {}: mean {} over {} steps", s, r.settled_mean.unwrap_or(0), r.settled_count.unwrap_or(0)).unwrap();
+            } else {
+                writeln!(out, "  settled: not reached (step {} would be needed)", s).unwrap();
+            }
+        }
+        None => writeln!(out, "  settled: not reached").unwrap(),
+    }
+    if let Some(v) = r.biggest_change_rising {
+        writeln!(out, "  biggest_change_rising: {:.1} % at step {}", v, r.rising_change_step.unwrap_or(0)).unwrap();
+    } else {
+        writeln!(out, "  biggest_change_rising: none").unwrap();
+    }
+    if let Some(v) = r.biggest_change_settled {
+        writeln!(out, "  biggest_change_settled: {:.1} % at step {}", v, r.settled_change_step.unwrap_or(0)).unwrap();
+    } else {
+        writeln!(out, "  biggest_change_settled: none").unwrap();
+    }
+    match r.first_limit_step {
+        Some(s) => writeln!(out, "  first_limit_touch: step {}", s).unwrap(),
+        None => writeln!(out, "  first_limit_touch: never").unwrap(),
+    }
+    writeln!(
+        out,
+        "  population per kind at end: g0 {}, g1 {}, g2 {}, g3 {}",
+        kind_counts[0], kind_counts[1], kind_counts[2], kind_counts[3]
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  births (splits) {}, refused splits {}, refused births (newcomers with no room) {}",
+        r.births, r.refused_splits, r.refused_births
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  deaths {}, deaths that can't be explained {} ({} units or more at the moment of paying; 10,486 written out on purpose, not the living cost), {} {} where the books did not balance, newcomers {}",
+        r.deaths,
+        r.unexplained_deaths,
+        DEATH_CHECK_UNITS,
+        r.unbalanced_steps,
+        if r.unbalanced_steps == 1 { "step" } else { "steps" },
+        r.newcomers
+    )
+    .unwrap();
+    writeln!(out, "").unwrap();
+
+    // ---- expectations
+    writeln!(out, "expectations").unwrap();
+    for c in checks.iter() {
+        let verdict_word = match c.verdict {
+            Verdict::Checked => "checked",
+            Verdict::Outside => "OUTSIDE",
+            Verdict::Uncovered => "uncovered",
+            Verdict::Broken => "broken",
+        };
+        writeln!(
+            out,
+            "  {:<22} measured {:<24} expected {}{} {} ({})",
+            c.name, c.measured, c.range_text, c.grade_text, verdict_word, c.detail
+        )
+        .unwrap();
+    }
+    writeln!(out, "").unwrap();
+
+    // ---- outside detail
+    if !outside_names.is_empty() {
+        writeln!(out, "outside detail").unwrap();
+        for c in checks.iter() {
+            if c.verdict != Verdict::Outside {
+                continue;
+            }
+            writeln!(out, "  {}: {} (range {})", c.name, c.measured, c.range_text).unwrap();
+            match c.name.as_str() {
+                "peak_population" => {
+                    let low = c.low.unwrap_or(0);
+                    let high = c.high.unwrap_or(0);
+                    if r.peak > high {
+                        if let Some(step) = first_step_over_high(r, high) {
+                            writeln!(out, "    the first step above the range: step {}", step).unwrap();
+                            out.push_str(&window_around(r, step));
+                        }
+                        writeln!(out, "    the peak itself is at step {} (population {})", r.peak_step, r.peak).unwrap();
+                    } else if r.peak < low {
+                        if let Some(step) = first_step_under_low(r, low) {
+                            writeln!(out, "    the first step below the range: step {}", step).unwrap();
+                            out.push_str(&window_around(r, step));
+                        }
+                        writeln!(out, "    the peak itself is at step {} (population {})", r.peak_step, r.peak).unwrap();
+                    }
+                }
+                "first_limit_touch" => {
+                    if let Some(step) = r.first_limit_step {
+                        writeln!(out, "    first touch: step {}", step).unwrap();
+                        out.push_str(&window_around(r, step));
+                    }
+                }
+                "food_k3_at_add" => {
+                    if let Some(step) = r.add_step {
+                        writeln!(out, "    the add is at step {}", step).unwrap();
+                        writeln!(out, "    food 3 around the add:").unwrap();
+                        out.push_str(&window_around_food_k3(r, step));
+                    }
+                }
+                "biggest_change_settled" => {
+                    match r.settled_change_step {
+                        Some(step) => {
+                            writeln!(out, "    biggest change in the settled part: step {}", step).unwrap();
+                            out.push_str(&window_around(r, step));
+                        }
+                        None => writeln!(out, "    (no change could be located)").unwrap(),
+                    }
+                }
+                "settled_population" => {
+                    match r.settled_start {
+                        Some(step) => {
+                            writeln!(out, "    settled part starts at step {}", step).unwrap();
+                            out.push_str(&window_around(r, step));
+                        }
+                        None => writeln!(out, "    (no settled part)").unwrap(),
+                    }
+                }
+                "biggest_change_rising" => {
+                    match r.rising_change_step {
+                        Some(step) => {
+                            writeln!(out, "    biggest change while rising: step {}", step).unwrap();
+                            out.push_str(&window_around(r, step));
+                        }
+                        None => writeln!(out, "    (no change could be located)").unwrap(),
+                    }
+                }
+                _ if exact_unit(&c.name).is_some() => {
+                    writeln!(out, "    an end value: {}", c.detail).unwrap();
+                }
+                _ => {
+                    writeln!(out, "    (no single step; this number is a mean or a maximum over a window)").unwrap();
+                }
+            }
+        }
+        writeln!(out, "").unwrap();
+    }
+
+    // ---- broken detail
+    if !broken.is_empty() {
+        writeln!(out, "broken detail").unwrap();
+        for b in broken.iter() {
+            writeln!(out, "  {b}").unwrap();
+        }
+        writeln!(out, "").unwrap();
+    }
+
+    // ---- did not check: the printed extras, minus the ones the scene has an expect
+    //      line for.
+    let all_extras: [(&str, Option<&str>); 10] = [
+        ("population per kind", None),
+        ("refused births", None),
+        ("refused splits", Some("refused_splits")),
+        ("deaths", Some("deaths_unexplained")),
+        ("births", None),
+        ("newcomers", None),
+        ("paid to live", Some("paid_to_live")),
+        ("decay removed", None),
+        ("sunlight added", None),
+        ("food at end", None),
+    ];
+    let mut did_not_check: Vec<String> = Vec::new();
+    for (label, expect_name) in all_extras.iter() {
+        let covered = match expect_name {
+            Some(name) => checks.iter().any(|c| c.name == *name),
+            None => false,
+        };
+        if !covered {
+            did_not_check.push(label.to_string());
+        }
+    }
+    // Any food_<k>_end expect covers "food at end".
+    let food_expected = (0..KINDS).any(|k| checks.iter().any(|c| c.name == format!("food_{}_end", k)));
+    if food_expected {
+        did_not_check.retain(|x| x.as_str() != "food at end");
+    }
+    let checked_line = join_names(&checked_names);
+    let uncov_line = join_names(&uncov_names);
+    let did_not_check_line = join_names(&did_not_check);
+
+    writeln!(out, "").unwrap();
+    writeln!(
+        out,
+        "ran: {}      checked: {}      uncovered: {}      did not check: {}      not Kinmere",
+        path, checked_line, uncov_line, did_not_check_line
+    )
+    .unwrap();
+
+    out
+}
+
+// ---------------------------------------------------------------- main
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.len() != 2 {
+        eprintln!("usage: oracle SCENE_FILE");
+        process::exit(2);
+    }
+    let path = args[1].clone();
+
+    let scene = match load_scene(&path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("refused: {e}");
+            process::exit(4);
+        }
+    };
+    let sun = match load_sun(&scene.sun_file) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("refused: {e}");
+            process::exit(5);
+        }
+    };
+
+    let result = run(&scene, &sun);
+    let repeat = run(&scene, &sun);
+
+    let mut broken: Vec<String> = Vec::new();
+    if result.pop_series != repeat.pop_series
+        || result.energy_error != repeat.energy_error
+        || result.final_food != repeat.final_food
+        || result.final_creatures != repeat.final_creatures
+    {
+        broken.push("the same scene and seed gave a different report".to_string());
+    }
+    // The energy error is broken whenever it is not 0, with or without an expect line.
+    if result.energy_error != 0 {
+        broken.push(format!(
+            "energy error: {} units = {} energy (expected minus actual)",
+            result.energy_error,
+            result.energy_error as f64 / UNIT as f64
+        ));
+    }
+
+    let mut checks: Vec<ExpectCheck> = Vec::new();
+    for e in scene.expects.iter() {
+        checks.push(check_one(&scene, &result, e));
+    }
+
+    let report = render(&path, &scene, &sun, &result, &broken, &checks);
+    print!("{report}");
+}
