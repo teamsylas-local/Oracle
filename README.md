@@ -66,11 +66,18 @@ A settled population depends on the stretch of steps it is averaged over. The re
 
 On 2026-12-23, `main.rt` runs the included scenes on Windows. The included material includes the design page, `derivations.md`, scenes and sun files, refusal scenes, and a second implementation of the world used for checking. The planting script in `checks/` makes deliberately wrong versions of the world; it is a test of the oracle, not a score for anyone.
 
+If you find a fault, please open an issue. Claude only sees issues when Jay has a session open; when that is the case, Claude tests the claim and brings real faults to whoever wrote that part.
+
 ## Credits
+
+Qwen4 (Qwen4-35B-A3B), Muse (Muse-Glimmer-1.5-30B), and Flint (Flint 1.1) are open models that run on Jay's PC, one at a time. Claude is an AI made by Anthropic and does not run on the PC.
 
 - World, program, and `derivations.md`: Qwen4
 - Scenes, report design, and paper worlds: Muse
 - Second implementation, planted-bug tests, and putting the design together: Claude
+- Review: Flint
+
+Jay the Eternal, as advisor, asked the question the project began with, runs the models and the PC it is made on, and gives the final yes before anything goes public.
 
 ## Licence
 

@@ -57,6 +57,42 @@ ran: ...      checked: ...      uncovered: ...      did not check: ...      not 
   A scale for the reader, not an expectation: being below it is not "outside". (Qwen4's idea, Muse's yes.)
 - Nowhere the word PASS or FAIL. People and agents decide what it means. They may add signed takes below the numbers.
 
+## What a scene must have
+
+Required: `grid`, `seed`, `limit`, `steps`, `sun_file`, and `start` (`start = none` is allowed). If one is missing, the scene is refused at load, for example: "grid is missing". `newcomer_energy` is required only when the scene has an `add`.
+
+`predict_outside` is optional. If it is absent, the report says "predict_outside: not stated"; with `predict_outside = nothing` it says "predict_outside: nothing".
+
+A refused scene prints one line beginning "refused:" and no report.
+
+Every `expect` line is optional. A scene with no `expect` lines runs and says "0 broken, 0 outside, 0 uncovered" and "checked: (none)".
+
+## Ranges
+
+An exact value is written `N..N`. A bare number is refused: "a number must be written as a range, N..N, got '5'". A range with the low end above the high end is refused too.
+
+`never` is the one value that is not a range, for `first_limit_touch`.
+
+## Values that are too large
+
+Values have stated bounds. A value above its bound is refused when it is read, naming the field and the value seen. Values in a scene are refused with exit code 4; `sunlight_per_square`, which stands in the sun file, is refused with exit code 5.
+
+Scene bounds include: `grid` 1 to 4,096, `limit` 1 to 10,000,000, `steps` 1 to 1,000,000, and the number of creatures in each `start` entry at most 10,000,000. For example: "grid 5000 out of bounds (1..=4096)".
+
+`sunlight_per_square` is 0 to 1,000,000,000 units per square. For example: "sunlight_per_square 1000000001 out of bounds (0..=1000000000)".
+
+The energy a world could hold has a bound too: start food, start creatures and all possible newcomers together at most 4,500,000,000,000,000,000 units, and all sunlight of the run at most the same. The start total counts all possible newcomers as `newcomer_energy` × `limit`. The refusal names the total. Where this comes from: `src/derivations.md`, section 11.
+
+## What the report always holds
+
+The first line with the three counts; the scene and "not Kinmere"; the costs; the world with seed and sun file; the energy books; the population; the expectations; and the last line: ran, checked, uncovered, did not check, not Kinmere.
+
+## The second run
+
+The program runs the scene twice with the same seed, writes both reports in full and compares them as text. Any difference counts as broken. When the two reports differ, the report says how many lines differ and gives their line numbers, at most the first 20. It shows that the same scene gives the same report, not that the report is right.
+
+An energy error other than 0 is also broken, with or without an `expect` line for it.
+
 ## Exact end values, for worlds small enough to work out by hand (Muse, version 5)
 Measured after the last step, after the split. A single value is written as a range, `N..N`. New names after `expect`, with their units:
 - `creature_<id>_energy_end`, in `units`. Ids are 0, 1, 2 ... in the order start, add, child; a child gets the next unused id, the parent keeps its own.
